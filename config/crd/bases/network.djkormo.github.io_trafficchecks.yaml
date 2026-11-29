@@ -222,8 +222,8 @@ spec:
                 format: int64
                 type: integer
               nonCompliantTargets:
-                description: NonCompliantTargets holds the names of targets whose
-                  observed access did not match the expectation.
+                description: NonCompliantTargets holds targets whose checks failed,
+                  including errors and inconclusive results.
                 items:
                   type: string
                 type: array
@@ -245,6 +245,15 @@ spec:
                     message:
                       type: string
                     name:
+                      type: string
+                    outcome:
+                      description: Outcome differentiates confirmed access, confirmed
+                        blocking, and probe failures.
+                      enum:
+                      - allowed
+                      - blocked
+                      - error
+                      - inconclusive
                       type: string
                     protocol:
                       description: ProtocolType defines the protocol for the connectivity

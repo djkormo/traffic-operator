@@ -1,0 +1,25 @@
+apiVersion: network.djkormo.github.io/v1alpha1
+kind: TrafficCheck
+metadata:
+  name: mixed-access-connectivity
+  namespace: default
+spec:
+  podLabels:
+    app: frontend
+  probeImage: nicolaka/netshoot:latest
+  targets:
+    - name: public-api-allowed
+      type: External
+      protocol: TCP
+      host: api.github.com
+      port: 443
+      access: true
+      timeoutSeconds: 5
+    - name: gogs-svc
+      type: KubernetesService
+      protocol: TCP
+      host: gogs-svc
+      namespace: default
+      port: 1111
+      access: false
+      timeoutSeconds: 3

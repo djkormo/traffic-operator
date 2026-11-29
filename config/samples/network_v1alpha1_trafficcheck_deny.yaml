@@ -12,15 +12,15 @@ spec:
   - name: database-must-be-denied
     type: KubernetesService
     protocol: TCP
-    host: database
-    namespace: production
+    host: gogs-svc
+    namespace: default
     port: 5432
     access: false
     timeoutSeconds: 3
   - name: database-must-be-denied-external
     type: External
     protocol: TCP
-    host: black.house.gov
+    host: www.onet.pl
     port: 5432
     access: false
     timeoutSeconds: 3

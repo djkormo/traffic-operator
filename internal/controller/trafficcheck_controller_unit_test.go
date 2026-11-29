@@ -224,7 +224,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			}
 			cmd := buildTargetCommand(t, unitNamespace)
 			Expect(cmd).To(ContainSubstring("--max-time 5"))
-			Expect(cmd).To(ContainSubstring(`"https://secure.example.com:443/"`))
+			Expect(cmd).To(ContainSubstring(`'https://secure.example.com:443/'`))
 			Expect(cmd).NotTo(ContainSubstring("-k"))
 			Expect(cmd).To(ContainSubstring(`[ "$code" -ge 200 ] && [ "$code" -lt 400 ]`))
 		})
@@ -237,7 +237,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 				Port: 8080,
 			}
 			cmd := buildTargetCommand(t, "custom-ns")
-			Expect(cmd).To(ContainSubstring("mysvc.custom-ns.svc.cluster.local 8080"))
+			Expect(cmd).To(ContainSubstring("'mysvc.custom-ns.svc.cluster.local' 8080"))
 			Expect(cmd).To(ContainSubstring("nc -z -w 5"))
 		})
 
@@ -251,8 +251,21 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 				Access: &access,
 			}
 			cmd := buildTargetCommand(target, unitNamespace)
-			Expect(cmd).To(ContainSubstring(`[ "$reachable" = "false" ]`))
-			Expect(cmd).To(ContainSubstring(`RESULT|blocked-target|TCP|example.com:443|$check|$reachable|$message`))
+			Expect(cmd).To(ContainSubstring("command -v nc"))
+			Expect(cmd).To(ContainSubstring("nc -z -w 5 'example.com' 443"))
+			Expect(cmd).To(ContainSubstring("printf 'RESULT|%s|%s|%s|%s|%s|%s|%s"))
+			Expect(cmd).To(ContainSubstring("'blocked-target'"))
+		})
+
+		It("marks UDP checks inconclusive instead of treating a send as proof", func() {
+			target := networkv1alpha1.TargetEndpoint{
+				Name: "udp-target", Type: networkv1alpha1.TargetTypeExternal,
+				Protocol: networkv1alpha1.ProtocolUDP, Host: "dns.example", Port: 53,
+			}
+			cmd := buildTargetCommand(target, unitNamespace)
+			Expect(cmd).To(ContainSubstring("outcome=inconclusive"))
+			Expect(cmd).To(ContainSubstring("netcat not found"))
+			Expect(cmd).To(ContainSubstring("nc -z -u -w 5 'dns.example' 53"))
 		})
 	})
 
@@ -309,42 +322,131 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 				},
 			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: unitNamespace}}
-			_, _, _, err := r.collectResults(ctx, pod)
+			_, _, _, err := r.collectResults(ctx, pod, []networkv1alpha1.TargetEndpoint{
+				{Name: "t1", Type: networkv1alpha1.TargetTypeExternal, Host: "example.com", Port: 80},
+			}, unitNamespace)
 			Expect(err).To(MatchError("pod log read failure"))
 		})
 
-		It("ignores malformed log lines in collectResults", func() {
+		It("fails closed when result lines are malformed", func() {
 			r := &TrafficCheckReconciler{
 				LogReader: func(ctx context.Context, ns, podName string) (string, error) {
-					return "invalid line\nRESULT|incomplete|parts\nRESULT|ok|TCP|addr:80|PASS|ok message\n", nil
+					return "invalid line\nRESULT|incomplete|parts\nRESULT|ok|TCP|addr:80|allowed|PASS|true|ok message\n", nil
 				},
 			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p2", Namespace: unitNamespace}}
-			results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, pod)
+			targets := []networkv1alpha1.TargetEndpoint{
+				{Name: "ok", Type: networkv1alpha1.TargetTypeExternal, Host: "addr", Port: 80},
+			}
+			results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, pod, targets, unitNamespace)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(allPassed).To(BeTrue())
+			Expect(allPassed).To(BeFalse())
 			Expect(results).To(HaveLen(1))
-			Expect(results[0].Name).To(Equal("ok"))
-			Expect(nonCompliantTargets).To(BeEmpty())
+			Expect(results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeError))
+			Expect(nonCompliantTargets).To(Equal([]string{"ok"}))
 		})
 
 		It("reports actual connectivity separately from the expectation result", func() {
 			r := &TrafficCheckReconciler{
 				LogReader: func(ctx context.Context, ns, podName string) (string, error) {
-					return "RESULT|blocked|TCP|db:5432|PASS|false|TCP connection timed out\n" +
-						"RESULT|unexpectedly-blocked|TCP|api:443|FAIL|false|TCP connection timed out\n" +
-						"RESULT|unexpectedly-open|TCP|web:80|FAIL|true|TCP connection succeeded\n", nil
+					return "RESULT|blocked|TCP|db:5432|blocked|PASS|false|TCP connection timed out\n" +
+						"RESULT|unexpectedly-blocked|TCP|api:443|blocked|FAIL|false|TCP connection timed out\n" +
+						"RESULT|unexpectedly-open|TCP|web:80|allowed|FAIL|true|TCP connection succeeded\n", nil
 				},
 			}
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p3", Namespace: unitNamespace}}
-			results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, pod)
+			blocked := false
+			targets := []networkv1alpha1.TargetEndpoint{
+				{Name: "blocked", Type: networkv1alpha1.TargetTypeExternal, Host: "db", Port: 5432, Access: &blocked},
+				{Name: "unexpectedly-blocked", Type: networkv1alpha1.TargetTypeExternal, Host: "api", Port: 443},
+				{Name: "unexpectedly-open", Type: networkv1alpha1.TargetTypeExternal, Host: testWebValue, Port: 80, Access: &blocked},
+			}
+			results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, pod, targets, unitNamespace)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(allPassed).To(BeFalse())
 			Expect(results).To(HaveLen(3))
 			Expect(results[0].Reachable).To(BeFalse())
 			Expect(results[1].Reachable).To(BeFalse())
+			Expect(results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeBlocked))
 			Expect(results[0].Message).To(ContainSubstring("timed out"))
 			Expect(nonCompliantTargets).To(Equal([]string{"unexpectedly-blocked", "unexpectedly-open"}))
+		})
+
+		It("requires exactly one valid result for every target", func() {
+			r := &TrafficCheckReconciler{
+				LogReader: func(ctx context.Context, ns, podName string) (string, error) {
+					return "", nil
+				},
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-empty", Namespace: unitNamespace}}
+			targets := []networkv1alpha1.TargetEndpoint{
+				{Name: "one", Type: networkv1alpha1.TargetTypeExternal, Host: "one.example", Port: 80},
+				{Name: "two", Type: networkv1alpha1.TargetTypeExternal, Host: "two.example", Port: 80},
+			}
+			results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, pod, targets, unitNamespace)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(allPassed).To(BeFalse())
+			Expect(results).To(HaveLen(2))
+			Expect(results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeError))
+			Expect(results[1].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeError))
+			Expect(nonCompliantTargets).To(Equal([]string{"one", "two"}))
+		})
+
+		It("never accepts an inconclusive UDP result as an access assertion", func() {
+			r := &TrafficCheckReconciler{
+				LogReader: func(ctx context.Context, ns, podName string) (string, error) {
+					return "RESULT|dns|UDP|dns.example:53|inconclusive|FAIL|false|cannot confirm UDP delivery\n", nil
+				},
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-udp", Namespace: unitNamespace}}
+			blocked := false
+			targets := []networkv1alpha1.TargetEndpoint{{
+				Name: "dns", Type: networkv1alpha1.TargetTypeExternal,
+				Protocol: networkv1alpha1.ProtocolUDP, Host: "dns.example", Port: 53, Access: &blocked,
+			}}
+			results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, pod, targets, unitNamespace)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(allPassed).To(BeFalse())
+			Expect(results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeInconclusive))
+			Expect(nonCompliantTargets).To(Equal([]string{"dns"}))
+		})
+
+		It("does not treat a probe error as proof that access was blocked", func() {
+			r := &TrafficCheckReconciler{
+				LogReader: func(ctx context.Context, ns, podName string) (string, error) {
+					return "RESULT|target|TCP|missing.example:443|error|FAIL|false|DNS resolution failed\n", nil
+				},
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-error", Namespace: unitNamespace}}
+			blocked := false
+			targets := []networkv1alpha1.TargetEndpoint{{
+				Name: testTargetName, Type: networkv1alpha1.TargetTypeExternal,
+				Host: "missing.example", Port: 443, Access: &blocked,
+			}}
+			results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, pod, targets, unitNamespace)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(allPassed).To(BeFalse())
+			Expect(results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeError))
+			Expect(nonCompliantTargets).To(Equal([]string{testTargetName}))
+		})
+
+		It("reports HTTP status failures as non-compliant", func() {
+			r := &TrafficCheckReconciler{
+				LogReader: func(ctx context.Context, ns, podName string) (string, error) {
+					return "RESULT|http|HTTP|http://web:80/|allowed|FAIL|true|HTTP 503\n", nil
+				},
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-http-fail", Namespace: unitNamespace}}
+			targets := []networkv1alpha1.TargetEndpoint{{
+				Name: "http", Type: networkv1alpha1.TargetTypeExternal,
+				Protocol: networkv1alpha1.ProtocolHTTP, Host: testWebValue, Port: 80,
+				ExpectedStatusCode: 200,
+			}}
+			results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, pod, targets, unitNamespace)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(allPassed).To(BeFalse())
+			Expect(results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeAllowed))
+			Expect(nonCompliantTargets).To(Equal([]string{"http"}))
 		})
 
 		It("calls Clientset GetLogs when LogReader is nil and handles errors and streams", func() {
@@ -360,7 +462,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			// Test successful log streaming via test server
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("RESULT|web|HTTP|http://example:80|PASS|HTTP 200\n"))
+				_, _ = w.Write([]byte("RESULT|web|HTTP|http://example:80|allowed|PASS|true|HTTP 200\n"))
 			}))
 			defer ts.Close()
 			streamCs, err := kubernetes.NewForConfig(&rest.Config{Host: ts.URL})
@@ -686,7 +788,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 			defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-			r := newReconciler("RESULT|t1|TCP|example.com:80|PASS|ok\n")
+			r := newReconciler("RESULT|t1|TCP|example.com:80|allowed|PASS|true|ok\n")
 			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: unitNamespace}}
 			_, err := r.Reconcile(ctx, req)
 			Expect(err).NotTo(HaveOccurred())

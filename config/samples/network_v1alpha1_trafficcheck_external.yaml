@@ -8,6 +8,7 @@ metadata:
     # network.djkormo.github.io/stop-reconcile: "true"
     #
     # Annotation to trigger an on-demand re-reconciliation:
+    # The controller retains this annotation and resets it to "false" after consuming the request.
     # network.djkormo.github.io/re-run: "true"
 spec:
   podLabels:
@@ -34,7 +35,7 @@ spec:
       timeoutSeconds: 5
     - name: google-dns
       type: External
-      protocol: UDP
+      protocol: TCP
       host: 8.8.8.8
       namespace: default
       port: 53

@@ -28,9 +28,9 @@ import (
 
 const (
 	defaultProbeImageEnv = operatorconfig.ProbeImageConfigMapKey
-	configMapNameEnv     = "TRAFFIC_OPERATOR_CONFIGMAP_NAME"
-	podNamespaceEnv      = "POD_NAMESPACE"
-	helmReleaseNameEnv   = "HELM_RELEASE_NAME"
+	configMapNameEnv     = operatorconfig.ConfigMapNameEnvironmentVar
+	podNamespaceEnv      = operatorconfig.PodNamespaceEnvironmentVar
+	helmReleaseNameEnv   = operatorconfig.HelmReleaseEnvironmentVar
 )
 
 var (
@@ -78,38 +78,18 @@ func parseFlags(flagSet *flag.FlagSet, args []string) (*Options, error) {
 }
 
 func defaultSetupReconciler(mgr ctrl.Manager, clientset kubernetes.Interface) error {
-	defaultProbeImage := strings.TrimSpace(os.Getenv(defaultProbeImageEnv))
-	if defaultProbeImage == "" {
-		defaultProbeImage = operatorconfig.DefaultProbeImage
-	}
-	configMapName := strings.TrimSpace(os.Getenv(configMapNameEnv))
-	if configMapName == "" {
-		configMapName = operatorconfig.DefaultProbeConfigMapName
-	}
-	namespace := strings.TrimSpace(os.Getenv(podNamespaceEnv))
-	if namespace == "" {
-		namespaceBytes, err := os.ReadFile(operatorconfig.ServiceAccountNamespacePath)
-		if err != nil {
-			return fmt.Errorf(
-				"determine operator namespace from %s or %s: %w",
-				podNamespaceEnv,
-				operatorconfig.ServiceAccountNamespacePath,
-				err,
-			)
-		}
-		namespace = strings.TrimSpace(string(namespaceBytes))
-		if namespace == "" {
-			return fmt.Errorf("operator namespace is empty in %s", operatorconfig.ServiceAccountNamespacePath)
-		}
+	settings, err := operatorconfig.Load()
+	if err != nil {
+		return err
 	}
 
 	defaultProbeImage, err := ensureProbeConfigMap(
 		context.Background(),
 		clientset,
-		namespace,
-		configMapName,
-		defaultProbeImage,
-		strings.TrimSpace(os.Getenv(helmReleaseNameEnv)),
+		settings.Namespace,
+		settings.ConfigMapName,
+		settings.DefaultProbeImage,
+		settings.HelmReleaseName,
 	)
 	if err != nil {
 		return err

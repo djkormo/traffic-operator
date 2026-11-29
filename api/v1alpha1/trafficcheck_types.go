@@ -50,6 +50,18 @@ const (
 	ProtocolHTTPS ProtocolType = "HTTPS"
 )
 
+// ProbeOutcome describes what the probe could establish about a target.
+// Inconclusive is used for UDP because a successful UDP send does not prove delivery.
+// +kubebuilder:validation:Enum=allowed;blocked;error;inconclusive
+type ProbeOutcome string
+
+const (
+	ProbeOutcomeAllowed      ProbeOutcome = "allowed"
+	ProbeOutcomeBlocked      ProbeOutcome = "blocked"
+	ProbeOutcomeError        ProbeOutcome = "error"
+	ProbeOutcomeInconclusive ProbeOutcome = "inconclusive"
+)
+
 type TargetEndpoint struct {
 	// Name is a human-readable identifier for this target.
 	// +kubebuilder:validation:MinLength=1
@@ -129,9 +141,11 @@ type TrafficCheckSpec struct {
 }
 
 type TargetResult struct {
-	Name        string       `json:"name"`
-	Protocol    ProtocolType `json:"protocol"`
-	Address     string       `json:"address"`
+	Name     string       `json:"name"`
+	Protocol ProtocolType `json:"protocol"`
+	Address  string       `json:"address"`
+	// Outcome differentiates confirmed access, confirmed blocking, and probe failures.
+	Outcome     ProbeOutcome `json:"outcome,omitempty"`
 	Reachable   bool         `json:"reachable"`
 	Message     string       `json:"message,omitempty"`
 	LastChecked metav1.Time  `json:"lastChecked"`
@@ -147,7 +161,7 @@ type TrafficCheckStatus struct {
 	// Results holds the connectivity outcome for each configured target.
 	Results []TargetResult `json:"results,omitempty"`
 
-	// NonCompliantTargets holds the names of targets whose observed access did not match the expectation.
+	// NonCompliantTargets holds targets whose checks failed, including errors and inconclusive results.
 	NonCompliantTargets []string `json:"nonCompliantTargets,omitempty"`
 
 	// Conditions represent the latest available observations of the TrafficCheck state.

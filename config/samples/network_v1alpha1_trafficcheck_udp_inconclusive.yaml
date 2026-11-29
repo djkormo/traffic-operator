@@ -1,0 +1,24 @@
+apiVersion: network.djkormo.github.io/v1alpha1
+kind: TrafficCheck
+metadata:
+  name: udp-inconclusive
+  namespace: default
+spec:
+  podLabels:
+    app: frontend
+  probeImage: nicolaka/netshoot:latest
+  targets:
+    - name: public-dns
+      type: External
+      protocol: UDP
+      host: 1.1.1.1
+      port: 53
+      timeoutSeconds: 3
+
+    - name: kube-dns
+      type: KubernetesService
+      protocol: UDP
+      host: kube-dns
+      namespace: kube-system
+      port: 53
+      timeoutSeconds: 3
