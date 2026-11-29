@@ -49,7 +49,7 @@ It continuously reconciles `TrafficCheck` custom resources by orchestrating ephe
 
 ## Installation via Helm
 
-The recommended way to deploy `traffic-operator` is via the provided Helm chart in [`charts/traffic-operator`](file:///mnt/c/development/kubernetes/traffic-operator/charts/traffic-operator).
+The recommended way to deploy `traffic-operator` is via the provided Helm chart at https://djkormo.github.io/traffic-operator/
 
 ### Install the Chart
 
@@ -135,6 +135,10 @@ Check results:
 kubectl get trafficcheck connectivity-check
 kubectl describe trafficcheck connectivity-check
 ```
+
+Each `TrafficCheck` supports at most 100 targets, and probe logs are capped at 1 MiB. Probe Jobs and pods have a 10-minute active deadline; probe containers request 10m CPU and 32 MiB memory, with limits of 500m CPU and 128 MiB memory. Kubernetes Service targets resolve as `<service>.<namespace>.svc`, using the probe pod's DNS search domains instead of assuming `cluster.local`. Target names and target namespaces must be DNS labels. Hosts must be hostnames or IP addresses. HTTP paths must start with `/` and may contain only letters, digits, `.`, `_`, `~`, `/`, `%`, and `-`; invalid targets are rejected by the controller and are never passed to a probe Job.
+
+While a probe Job is pending, reconciliation waits for owned Job events rather than polling at a fixed interval.
 
 Set `access: false` on a target to assert that the probe cannot reach it. The `Ready` condition is true only when every configured target has exactly one valid result and its observed result matches the expected `access` value; `.status.results[].reachable` reports whether a connection was confirmed. A false `reachable` value alone does not prove that traffic was blocked: inspect `outcome`, which can be `allowed`, `blocked`, `error`, or `inconclusive`. DNS failures, missing probe tools, malformed or missing results, and failed Jobs are errors and never satisfy `access: false`. `kubectl get trafficcheck` shows every target whose check did not pass—including errors and inconclusive results—in the `NONCOMPLIANT` column; existing failed results are backfilled on the next reconciliation. Omitting `access` defaults to `true`.
 

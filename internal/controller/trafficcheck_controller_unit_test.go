@@ -1,10 +1,13 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -14,8 +17,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -78,6 +83,245 @@ func (f failingStatusWriter) Update(ctx context.Context, obj client.Object, opts
 
 func (f failingStatusWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 	return f.err
+}
+
+func newControllerTestClient(t *testing.T, objects ...client.Object) client.Client {
+	t.Helper()
+	testScheme := runtime.NewScheme()
+	if err := networkv1alpha1.AddToScheme(testScheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := batchv1.AddToScheme(testScheme); err != nil {
+		t.Fatal(err)
+	}
+	return fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithStatusSubresource(&networkv1alpha1.TrafficCheck{}).
+		WithObjects(objects...).
+		Build()
+}
+
+func quantityString(resources corev1.ResourceList, name corev1.ResourceName) string {
+	quantity := resources[name]
+	return quantity.String()
+}
+
+func TestInvalidTargetReconcileIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	const namespace = "default"
+	tc := &networkv1alpha1.TrafficCheck{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid-target", Namespace: namespace},
+		Spec: networkv1alpha1.TrafficCheckSpec{
+			Targets: []networkv1alpha1.TargetEndpoint{{
+				Name: testTargetName, Type: networkv1alpha1.TargetTypeExternal,
+				Host: "bad host", Port: 443,
+			}},
+		},
+	}
+	testClient := newControllerTestClient(t, tc)
+	reconciler := &TrafficCheckReconciler{Client: testClient}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: tc.Name, Namespace: tc.Namespace}}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	var first networkv1alpha1.TrafficCheck
+	if err := testClient.Get(ctx, request.NamespacedName, &first); err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Status.Results) != 1 {
+		t.Fatalf("expected one invalid-target result, got %d", len(first.Status.Results))
+	}
+	firstResourceVersion := first.ResourceVersion
+	firstChecked := first.Status.Results[0].LastChecked
+
+	var jobs batchv1.JobList
+	if err := testClient.List(ctx, &jobs, client.InNamespace(namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("expected no probe jobs for invalid target, got %d", len(jobs.Items))
+	}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	var second networkv1alpha1.TrafficCheck
+	if err := testClient.Get(ctx, request.NamespacedName, &second); err != nil {
+		t.Fatal(err)
+	}
+	if second.ResourceVersion != firstResourceVersion {
+		t.Fatalf("expected status to remain unchanged, resourceVersion changed from %q to %q", firstResourceVersion, second.ResourceVersion)
+	}
+	if !firstChecked.Equal(&second.Status.Results[0].LastChecked) {
+		t.Fatal("expected invalid-target result timestamp to remain stable")
+	}
+}
+
+func TestInvalidTargetCountProducesBoundedStatus(t *testing.T) {
+	ctx := context.Background()
+	const namespace = "default"
+	targets := make([]networkv1alpha1.TargetEndpoint, networkv1alpha1.MaxTrafficCheckTargets+1)
+	for i := range targets {
+		targets[i] = networkv1alpha1.TargetEndpoint{
+			Name: fmt.Sprintf("target-%03d", i), Type: networkv1alpha1.TargetTypeExternal,
+			Host: testExampleHost, Port: 443,
+		}
+	}
+	tc := &networkv1alpha1.TrafficCheck{
+		ObjectMeta: metav1.ObjectMeta{Name: "too-many-targets", Namespace: namespace},
+		Spec:       networkv1alpha1.TrafficCheckSpec{Targets: targets},
+	}
+	testClient := newControllerTestClient(t, tc)
+	reconciler := &TrafficCheckReconciler{Client: testClient}
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: tc.Name, Namespace: tc.Namespace}}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	var result networkv1alpha1.TrafficCheck
+	if err := testClient.Get(ctx, request.NamespacedName, &result); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(result.Status.Results); got != networkv1alpha1.MaxTrafficCheckTargets {
+		t.Fatalf("expected at most %d results, got %d", networkv1alpha1.MaxTrafficCheckTargets, got)
+	}
+	if got := len(result.Status.NonCompliantTargets); got != networkv1alpha1.MaxTrafficCheckTargets {
+		t.Fatalf("expected at most %d non-compliant targets, got %d", networkv1alpha1.MaxTrafficCheckTargets, got)
+	}
+}
+
+func TestReadPodLogsLimitBytes(t *testing.T) {
+	limitQuery := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		limitQuery <- req.URL.Query().Get("limitBytes")
+		_, _ = w.Write(bytes.Repeat([]byte("x"), int(probeLogLimitBytes*2)))
+	}))
+	defer server.Close()
+
+	clientset, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciler := &TrafficCheckReconciler{Clientset: clientset}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: "default"}}
+	logs, err := reconciler.readPodLogs(context.Background(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := <-limitQuery, fmt.Sprint(probeLogLimitBytes); got != want {
+		t.Fatalf("expected limitBytes query %q, got %q", want, got)
+	}
+	if got, want := len(logs), int(probeLogLimitBytes); got != want {
+		t.Fatalf("expected at most %d log bytes, got %d", want, got)
+	}
+}
+
+func TestProbeJobNameStaysWithinKubernetesLimit(t *testing.T) {
+	if got, want := probeJobName("frontend", 7), "traffic-probe-frontend-g7"; got != want {
+		t.Fatalf("expected short job name %q, got %q", want, got)
+	}
+
+	longName := strings.Repeat("a", 80)
+	names := []string{
+		probeJobName(longName, 7),
+		probeJobName("name.with.dots", 42),
+		probeJobName(longName, int64(1234567890123456789)),
+	}
+	for _, name := range names {
+		if len(name) > maxProbeJobNameLength {
+			t.Errorf("job name length %d exceeds %d: %q", len(name), maxProbeJobNameLength, name)
+		}
+		if problems := validation.IsValidLabelValue(name); len(problems) > 0 {
+			t.Errorf("job name is not a valid label value %q: %v", name, problems)
+		}
+		if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
+			t.Errorf("job name is not a valid DNS subdomain %q: %v", name, problems)
+		}
+	}
+
+	firstLongName := strings.Repeat("a", 80) + "x"
+	secondLongName := strings.Repeat("a", 80) + "y"
+	if probeJobName(firstLongName, 7) == probeJobName(secondLongName, 7) {
+		t.Fatal("expected long names with the same prefix to produce distinct job names")
+	}
+}
+
+func TestBuildProbeJobSetsResourceAndTimeLimits(t *testing.T) {
+	tc := &networkv1alpha1.TrafficCheck{
+		ObjectMeta: metav1.ObjectMeta{Name: "probe-limits", Namespace: "default"},
+		Spec: networkv1alpha1.TrafficCheckSpec{
+			Targets: []networkv1alpha1.TargetEndpoint{{
+				Name: testTargetName, Type: networkv1alpha1.TargetTypeExternal,
+				Host: "probe.example", Port: 443,
+			}},
+		},
+	}
+	job := (&TrafficCheckReconciler{}).buildProbeJob(tc, "probe-job")
+	if job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != probeActiveDeadlineSeconds {
+		t.Fatalf("expected job active deadline of %d seconds", probeActiveDeadlineSeconds)
+	}
+	podSpec := job.Spec.Template.Spec
+	if podSpec.ActiveDeadlineSeconds == nil || *podSpec.ActiveDeadlineSeconds != probeActiveDeadlineSeconds {
+		t.Fatalf("expected pod active deadline of %d seconds", probeActiveDeadlineSeconds)
+	}
+	container := podSpec.Containers[0]
+	if got := quantityString(container.Resources.Requests, corev1.ResourceCPU); got != "10m" {
+		t.Fatalf("expected 10m CPU request, got %s", got)
+	}
+	if got := quantityString(container.Resources.Requests, corev1.ResourceMemory); got != "32Mi" {
+		t.Fatalf("expected 32Mi memory request, got %s", got)
+	}
+	if got := quantityString(container.Resources.Limits, corev1.ResourceCPU); got != "500m" {
+		t.Fatalf("expected 500m CPU limit, got %s", got)
+	}
+	if got := quantityString(container.Resources.Limits, corev1.ResourceMemory); got != "128Mi" {
+		t.Fatalf("expected 128Mi memory limit, got %s", got)
+	}
+}
+
+func TestResolveHostUsesClusterDomainIndependentServiceName(t *testing.T) {
+	service := networkv1alpha1.TargetEndpoint{
+		Type: networkv1alpha1.TargetTypeService, Host: "database",
+	}
+	if got, want := resolveHost(service, "app"), "database.app.svc"; got != want {
+		t.Fatalf("expected service host %q, got %q", want, got)
+	}
+	service.Namespace = "data"
+	if got, want := resolveHost(service, "app"), "database.data.svc"; got != want {
+		t.Fatalf("expected namespaced service host %q, got %q", want, got)
+	}
+}
+
+func TestPendingJobDoesNotRequestPolling(t *testing.T) {
+	const namespace = "default"
+	tc := &networkv1alpha1.TrafficCheck{
+		ObjectMeta: metav1.ObjectMeta{Name: "pending-job", Namespace: namespace, Generation: 1},
+		Spec: networkv1alpha1.TrafficCheckSpec{
+			Targets: []networkv1alpha1.TargetEndpoint{{
+				Name: testTargetName, Type: networkv1alpha1.TargetTypeExternal,
+				Host: "probe.example", Port: 443,
+			}},
+		},
+	}
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      probeJobName(tc.Name, tc.Generation),
+			Namespace: namespace,
+		},
+	}
+	testClient := newControllerTestClient(t, tc, job)
+	reconciler := &TrafficCheckReconciler{Client: testClient}
+
+	result, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: tc.Name, Namespace: namespace},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != (ctrl.Result{}) {
+		t.Fatalf("expected no scheduled requeue for pending Job, got %+v", result)
+	}
 }
 
 var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
@@ -208,6 +452,13 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			job := r.buildProbeJob(tc, "probe-job")
 			Expect(job.Spec.Template.Spec.Containers[0].Image).To(Equal(testNetshootImg))
 			Expect(*job.Spec.TTLSecondsAfterFinished).To(Equal(int32(60)))
+			Expect(*job.Spec.ActiveDeadlineSeconds).To(Equal(probeActiveDeadlineSeconds))
+			Expect(*job.Spec.Template.Spec.ActiveDeadlineSeconds).To(Equal(probeActiveDeadlineSeconds))
+			container := job.Spec.Template.Spec.Containers[0]
+			Expect(quantityString(container.Resources.Requests, corev1.ResourceCPU)).To(Equal("10m"))
+			Expect(quantityString(container.Resources.Requests, corev1.ResourceMemory)).To(Equal("32Mi"))
+			Expect(quantityString(container.Resources.Limits, corev1.ResourceCPU)).To(Equal("500m"))
+			Expect(quantityString(container.Resources.Limits, corev1.ResourceMemory)).To(Equal("128Mi"))
 
 			tc.Spec.ProbeImage = "custom/netshoot:v1"
 			job = r.buildProbeJob(tc, "probe-job-custom-image")
@@ -237,7 +488,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 				Port: 8080,
 			}
 			cmd := buildTargetCommand(t, "custom-ns")
-			Expect(cmd).To(ContainSubstring("'mysvc.custom-ns.svc.cluster.local' 8080"))
+			Expect(cmd).To(ContainSubstring("'mysvc.custom-ns.svc' 8080"))
 			Expect(cmd).To(ContainSubstring("nc -z -w 5"))
 		})
 
@@ -267,6 +518,50 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			Expect(cmd).To(ContainSubstring("netcat not found"))
 			Expect(cmd).To(ContainSubstring("nc -z -u -w 5 'dns.example' 53"))
 		})
+
+		It("rejects target fields that can inject shell syntax or probe records", func() {
+			const safeTargetName = "safe-target"
+			const safeHost = "example.com"
+			validTarget := networkv1alpha1.TargetEndpoint{
+				Name: safeTargetName, Type: networkv1alpha1.TargetTypeExternal,
+				Host: safeHost, Port: 443, Path: "/health",
+			}
+			invalidTargets := []networkv1alpha1.TargetEndpoint{
+				func() networkv1alpha1.TargetEndpoint {
+					target := validTarget
+					target.Host = "example.invalid/$(echo INJECTED>&2)"
+					return target
+				}(),
+				func() networkv1alpha1.TargetEndpoint {
+					target := validTarget
+					target.Name = "target\nRESULT|fake|TCP|fake:80|allowed|PASS|true|ok"
+					return target
+				}(),
+				func() networkv1alpha1.TargetEndpoint {
+					target := validTarget
+					target.Path = "/health\nRESULT|fake|TCP|fake:80|allowed|PASS|true|ok"
+					return target
+				}(),
+				func() networkv1alpha1.TargetEndpoint {
+					target := validTarget
+					target.Namespace = "default;$(id)"
+					return target
+				}(),
+			}
+			for _, target := range invalidTargets {
+				Expect(validateProbeTargets([]networkv1alpha1.TargetEndpoint{target}, unitNamespace)).To(HaveOccurred())
+			}
+		})
+
+		It("accepts DNS names, IP addresses, and safe HTTP paths", func() {
+			target := networkv1alpha1.TargetEndpoint{
+				Name: "ipv6-target", Type: networkv1alpha1.TargetTypeExternal,
+				Protocol: networkv1alpha1.ProtocolHTTPS, Host: "2001:db8::1",
+				Port: 443, Path: "/health/v1_2",
+			}
+			Expect(validateProbeTargets([]networkv1alpha1.TargetEndpoint{target}, unitNamespace)).To(Succeed())
+		})
+
 	})
 
 	Describe("findJobPod", func() {
@@ -499,7 +794,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			Expect(res).To(Equal(reconcile.Result{}))
 		})
 
-		It("requeues when probe Job is still running (not finished yet)", func() {
+		It("waits for owned Job events while the probe Job is running", func() {
 			crName := "check-job-running"
 			tc := &networkv1alpha1.TrafficCheck{
 				ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: unitNamespace},
@@ -525,7 +820,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			// 2nd reconcile: job exists with Succeeded=0 and Failed=0
 			res, err := r.Reconcile(ctx, req)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(res.RequeueAfter).To(Equal(3 * time.Second))
+			Expect(res).To(Equal(reconcile.Result{}))
 		})
 
 		It("does not recreate a manually deleted running job", func() {
@@ -586,7 +881,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 
 			res, err := r.Reconcile(ctx, req)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(res.RequeueAfter).To(Equal(1 * time.Second))
+			Expect(res).To(Equal(reconcile.Result{}))
 
 			// Clean up finalizer so job is removed
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: unitNamespace}, &job)).To(Succeed())
@@ -594,7 +889,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			_ = k8sClient.Update(ctx, &job)
 		})
 
-		It("requeues with error if job pod cannot be found when job succeeds", func() {
+		It("returns an error without a scheduled poll if the successful Job pod is missing", func() {
 			crName := "check-job-no-pod"
 			tc := &networkv1alpha1.TrafficCheck{
 				ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: unitNamespace},
@@ -620,7 +915,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			// Reconcile without creating the pod -> findJobPod returns error
 			res, err := r.Reconcile(ctx, req)
 			Expect(err).To(HaveOccurred())
-			Expect(res.RequeueAfter).To(Equal(3 * time.Second))
+			Expect(res).To(Equal(reconcile.Result{}))
 		})
 
 		It("returns error when collectResults fails during reconcile", func() {
@@ -724,7 +1019,7 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 			r := &TrafficCheckReconciler{Client: hookCl, Scheme: k8sClient.Scheme(), DefaultProbeImage: testNetshootImg}
 			res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: unitNamespace}})
 			Expect(err).NotTo(HaveOccurred())
-			Expect(res.RequeueAfter).To(Equal(2 * time.Second))
+			Expect(res).To(Equal(reconcile.Result{}))
 
 			// Test generic create error branch
 			hookClGeneric := customHookClient{

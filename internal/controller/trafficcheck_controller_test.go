@@ -93,7 +93,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		fakeLogs := "RESULT|k8s-api|TCP|kubernetes.default.svc.cluster.local:443|allowed|PASS|true|TCP connection succeeded\n" +
+		fakeLogs := "RESULT|k8s-api|TCP|kubernetes.default.svc:443|allowed|PASS|true|TCP connection succeeded\n" +
 			"RESULT|github|TCP|api.github.com:443|allowed|PASS|true|TCP connection succeeded\n"
 		r := newReconciler(fakeLogs)
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
@@ -101,7 +101,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		// 1st Reconcile: create Job
 		res, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(res).To(Equal(reconcile.Result{}))
 
 		jobName := fmt.Sprintf("traffic-probe-%s-g1", crName)
 		var job batchv1.Job
@@ -211,7 +211,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|blocked-db|TCP|database.production.svc.cluster.local:5432|blocked|PASS|false|TCP connection timed out or refused\n")
+		r := newReconciler("RESULT|blocked-db|TCP|database.production.svc:5432|blocked|PASS|false|TCP connection timed out or refused\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 		_, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
@@ -337,7 +337,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 			},
 			{
 				Name: gogsServiceName, Protocol: networkv1alpha1.ProtocolTCP,
-				Address: "gogs-svc.default.svc.cluster.local:1111", Outcome: networkv1alpha1.ProbeOutcomeBlocked,
+				Address: "gogs-svc.default.svc:1111", Outcome: networkv1alpha1.ProbeOutcomeBlocked,
 				Reachable: false, Message: "TCP connection timed out or refused", LastChecked: metav1.Now(),
 			},
 		}
@@ -427,7 +427,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|cluster-dns|UDP|kube-dns.kube-system.svc.cluster.local:53|inconclusive|FAIL|false|UDP delivery cannot be confirmed without an application response\n")
+		r := newReconciler("RESULT|cluster-dns|UDP|kube-dns.kube-system.svc:53|inconclusive|FAIL|false|UDP delivery cannot be confirmed without an application response\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		_, err := r.Reconcile(ctx, req)
@@ -484,7 +484,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|k8s-livez|HTTPS|https://kubernetes.default.svc.cluster.local:443/livez|allowed|PASS|true|HTTP 200\n")
+		r := newReconciler("RESULT|k8s-livez|HTTPS|https://kubernetes.default.svc:443/livez|allowed|PASS|true|HTTP 200\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		_, err := r.Reconcile(ctx, req)
@@ -494,7 +494,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		var job batchv1.Job
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, &job)).To(Succeed())
 		cmd := job.Spec.Template.Spec.Containers[0].Command[2]
-		Expect(cmd).To(ContainSubstring(`curl -sS -o /dev/null -w "%{http_code}" --max-time 3 -k 'https://kubernetes.default.svc.cluster.local:443/livez'`))
+		Expect(cmd).To(ContainSubstring(`curl -sS -o /dev/null -w "%{http_code}" --max-time 3 -k 'https://kubernetes.default.svc:443/livez'`))
 		Expect(cmd).To(ContainSubstring(`[ "$code" -eq 200 ]`))
 
 		simulateJobCompletion(jobName)
@@ -525,7 +525,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|svc-a|TCP|svc-a.default.svc.cluster.local:80|allowed|PASS|true|TCP connection succeeded\n")
+		r := newReconciler("RESULT|svc-a|TCP|svc-a.default.svc:80|allowed|PASS|true|TCP connection succeeded\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		// Run generation 1 to completion
@@ -571,7 +571,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|svc-stop|TCP|svc-stop.default.svc.cluster.local:80|allowed|PASS|true|TCP connection succeeded\n")
+		r := newReconciler("RESULT|svc-stop|TCP|svc-stop.default.svc:80|allowed|PASS|true|TCP connection succeeded\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		res, err := r.Reconcile(ctx, req)
@@ -606,7 +606,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		fakeLogs := "RESULT|svc-b|TCP|svc-b.default.svc.cluster.local:80|allowed|PASS|true|TCP connection succeeded\n"
+		fakeLogs := "RESULT|svc-b|TCP|svc-b.default.svc:80|allowed|PASS|true|TCP connection succeeded\n"
 		r := newReconciler(fakeLogs)
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
@@ -668,7 +668,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|svc-c|TCP|svc-c.default.svc.cluster.local:80|allowed|PASS|true|TCP connection succeeded\n")
+		r := newReconciler("RESULT|svc-c|TCP|svc-c.default.svc:80|allowed|PASS|true|TCP connection succeeded\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		// 1. Initial reconcile and job completion
@@ -732,7 +732,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|svc-d|TCP|svc-d.default.svc.cluster.local:80|allowed|PASS|true|TCP connection succeeded\n")
+		r := newReconciler("RESULT|svc-d|TCP|svc-d.default.svc:80|allowed|PASS|true|TCP connection succeeded\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		// Initial run
@@ -751,10 +751,10 @@ var _ = Describe("TrafficCheck Controller", func() {
 		tc.Annotations[networkv1alpha1.AnnotationReRun] = strTrue
 		Expect(k8sClient.Update(ctx, tc)).To(Succeed())
 
-		// Reconcile deletes the existing job and requests requeue
+		// Reconcile deletes the existing job; its owner event triggers the next reconcile.
 		res, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(res).To(Equal(reconcile.Result{}))
 
 		// Once deleted, next reconcile creates a new job
 		deleteJobAndPods(jobName)

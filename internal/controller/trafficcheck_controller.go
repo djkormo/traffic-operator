@@ -3,19 +3,24 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
+	"net"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -26,12 +31,21 @@ import (
 )
 
 const (
-	strTrue           = "true"
-	strFalse          = "false"
-	strYes            = "yes"
-	probeErrorReason  = "ProbeError"
-	probeErrorMessage = "One or more targets could not be probed reliably"
+	strTrue                       = "true"
+	strFalse                      = "false"
+	strYes                        = "yes"
+	probeErrorReason              = "ProbeError"
+	probeErrorMessage             = "One or more targets could not be probed reliably"
+	invalidTargetMessage          = "Invalid target configuration; no probe was run"
+	invalidTargetConditionMessage = "Target validation failed; no probe job was created"
+	probeJobNamePrefix            = "traffic-probe-"
+	maxProbeJobNameLength         = 63
 )
+
+const probeActiveDeadlineSeconds int64 = 600
+const probeLogLimitBytes int64 = 1 << 20
+
+var probePathPattern = regexp.MustCompile(`^/[A-Za-z0-9._~/%-]*$`)
 
 type TrafficCheckReconciler struct {
 	client.Client
@@ -50,26 +64,18 @@ type TrafficCheckReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 func (r *TrafficCheckReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
-
 	var tc networkv1alpha1.TrafficCheck
 	if err := r.Get(ctx, req.NamespacedName, &tc); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// 1. Check if reconciliation is stopped via annotation.
-	if isReconciliationStopped(&tc) {
-		logger.Info("Reconciliation is stopped via annotation", "trafficcheck", tc.Name)
-		reconciledCondition := meta.FindStatusCondition(tc.Status.Conditions, "Reconciled")
-		if tc.Status.ObservedGeneration != tc.Generation &&
-			(reconciledCondition == nil ||
-				reconciledCondition.Status != metav1.ConditionFalse ||
-				reconciledCondition.ObservedGeneration != tc.Generation ||
-				reconciledCondition.Reason != "ReconciliationPaused") {
-			r.setReconciledCondition(&tc, metav1.ConditionFalse, "ReconciliationPaused", "Reconciliation is paused for the current generation")
-			if err := r.Status().Update(ctx, &tc); err != nil {
-				return ctrl.Result{}, err
-			}
+	if stopped, err := r.handlePausedReconciliation(ctx, &tc); stopped || err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if validationErr := validateProbeTargets(tc.Spec.Targets, tc.Namespace); validationErr != nil {
+		if err := r.recordInvalidProbeTargets(ctx, &tc, validationErr); err != nil {
+			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
 	}
@@ -78,23 +84,23 @@ func (r *TrafficCheckReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	jobName := fmt.Sprintf("traffic-probe-%s-g%d", tc.Name, tc.Generation)
-	existingJob, result, handled, err := r.getOrCreateProbeJob(ctx, &tc, jobName)
+	jobName := probeJobName(tc.Name, tc.Generation)
+	existingJob, handled, err := r.getOrCreateProbeJob(ctx, &tc, jobName)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if handled {
-		return result, nil
+		return ctrl.Result{}, nil
 	}
 
 	// If the existing Job is in the process of being deleted, wait for it to be fully removed.
 	if existingJob.DeletionTimestamp != nil {
-		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
+		return ctrl.Result{}, nil
 	}
 
 	// 3. Wait until the Job finishes (Succeeded or Failed).
 	if existingJob.Status.Succeeded == 0 && existingJob.Status.Failed == 0 {
-		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
+		return ctrl.Result{}, nil
 	}
 
 	// If results for this Job have already been collected, wait for TTL cleanup or deletion.
@@ -132,7 +138,7 @@ func (r *TrafficCheckReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// 4. Find the Pod created by this Job and read its logs.
 	probePod, err := r.findJobPod(ctx, tc.Namespace, jobName)
 	if err != nil {
-		return ctrl.Result{RequeueAfter: 3 * time.Second}, err
+		return ctrl.Result{}, err
 	}
 
 	results, nonCompliantTargets, allPassed, err := r.collectResults(ctx, probePod, tc.Spec.Targets, tc.Namespace)
@@ -171,6 +177,85 @@ func (r *TrafficCheckReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	// Kubernetes TTL controller deletes the Job and its Pod after TTLSecondsAfterFinished.
 	return ctrl.Result{}, nil
+}
+
+func (r *TrafficCheckReconciler) handlePausedReconciliation(ctx context.Context, tc *networkv1alpha1.TrafficCheck) (bool, error) {
+	if !isReconciliationStopped(tc) {
+		return false, nil
+	}
+	log.FromContext(ctx).Info("Reconciliation is stopped via annotation", "trafficcheck", tc.Name)
+	reconciledCondition := meta.FindStatusCondition(tc.Status.Conditions, "Reconciled")
+	if tc.Status.ObservedGeneration != tc.Generation &&
+		(reconciledCondition == nil ||
+			reconciledCondition.Status != metav1.ConditionFalse ||
+			reconciledCondition.ObservedGeneration != tc.Generation ||
+			reconciledCondition.Reason != "ReconciliationPaused") {
+		r.setReconciledCondition(tc, metav1.ConditionFalse, "ReconciliationPaused", "Reconciliation is paused for the current generation")
+		if err := r.Status().Update(ctx, tc); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+func probeJobName(trafficCheckName string, generation int64) string {
+	generationSuffix := fmt.Sprintf("-g%d", generation)
+	name := probeJobNamePrefix + trafficCheckName + generationSuffix
+	if len(name) <= maxProbeJobNameLength {
+		return name
+	}
+
+	hash := sha256.Sum256([]byte(trafficCheckName))
+	hashSuffix := fmt.Sprintf("-%x", hash[:8])
+	maxTrafficCheckNameLength := maxProbeJobNameLength - len(probeJobNamePrefix) - len(hashSuffix) - len(generationSuffix)
+	shortName := strings.TrimRight(trafficCheckName[:maxTrafficCheckNameLength], "-.")
+	return probeJobNamePrefix + shortName + hashSuffix + generationSuffix
+}
+
+func (r *TrafficCheckReconciler) recordInvalidProbeTargets(ctx context.Context, tc *networkv1alpha1.TrafficCheck, validationErr error) error {
+	previousStatus := tc.Status.DeepCopy()
+	now := metav1.Now()
+	targets := tc.Spec.Targets
+	if len(targets) > networkv1alpha1.MaxTrafficCheckTargets {
+		targets = targets[:networkv1alpha1.MaxTrafficCheckTargets]
+	}
+	results := make([]networkv1alpha1.TargetResult, 0, len(targets))
+	nonCompliantTargets := make([]string, 0, len(targets))
+	for _, target := range targets {
+		checkedAt := now
+		if previousStatus.ObservedGeneration == tc.Generation {
+			for _, previousResult := range previousStatus.Results {
+				if previousResult.Name == target.Name &&
+					previousResult.Protocol == targetProtocol(target) &&
+					previousResult.Outcome == networkv1alpha1.ProbeOutcomeError &&
+					previousResult.Message == invalidTargetMessage {
+					checkedAt = previousResult.LastChecked
+					break
+				}
+			}
+		}
+		results = append(results, networkv1alpha1.TargetResult{
+			Name:        target.Name,
+			Protocol:    targetProtocol(target),
+			Outcome:     networkv1alpha1.ProbeOutcomeError,
+			Message:     invalidTargetMessage,
+			LastChecked: checkedAt,
+		})
+		nonCompliantTargets = append(nonCompliantTargets, target.Name)
+	}
+	tc.Status.ObservedGeneration = tc.Generation
+	tc.Status.Results = results
+	tc.Status.NonCompliantTargets = nonCompliantTargets
+	r.setReconciledCondition(tc, metav1.ConditionTrue, "InvalidProbeTarget", invalidTargetConditionMessage)
+	r.setCondition(tc, metav1.ConditionFalse, probeErrorReason, invalidTargetConditionMessage)
+	if equality.Semantic.DeepEqual(previousStatus, &tc.Status) {
+		return nil
+	}
+	if err := r.Status().Update(ctx, tc); err != nil {
+		return err
+	}
+	log.FromContext(ctx).Error(validationErr, "Rejected invalid TrafficCheck target configuration")
+	return nil
 }
 
 func (r *TrafficCheckReconciler) markJobCollected(ctx context.Context, job *batchv1.Job, jobName string) {
@@ -279,7 +364,40 @@ func normalizeUDPResults(tc *networkv1alpha1.TrafficCheck) (bool, bool, bool) {
 	return hasUDP, changed, hasProbeErrors
 }
 
-func (r *TrafficCheckReconciler) getOrCreateProbeJob(ctx context.Context, tc *networkv1alpha1.TrafficCheck, jobName string) (*batchv1.Job, ctrl.Result, bool, error) {
+func validateProbeTargets(targets []networkv1alpha1.TargetEndpoint, defaultNS string) error {
+	if len(targets) == 0 {
+		return fmt.Errorf("at least one target is required")
+	}
+	if len(targets) > networkv1alpha1.MaxTrafficCheckTargets {
+		return fmt.Errorf("at most %d targets are supported", networkv1alpha1.MaxTrafficCheckTargets)
+	}
+	for _, target := range targets {
+		if problems := validation.IsDNS1123Label(target.Name); len(problems) > 0 {
+			return fmt.Errorf("target name %q is invalid: %s", target.Name, strings.Join(problems, ", "))
+		}
+		if net.ParseIP(target.Host) == nil {
+			host := strings.TrimSuffix(strings.ToLower(target.Host), ".")
+			if problems := validation.IsDNS1123Subdomain(host); len(problems) > 0 {
+				return fmt.Errorf("target %q host must be a hostname or IP address", target.Name)
+			}
+		}
+		if target.Namespace != "" {
+			if problems := validation.IsDNS1123Label(target.Namespace); len(problems) > 0 {
+				return fmt.Errorf("target %q namespace is invalid: %s", target.Name, strings.Join(problems, ", "))
+			}
+		} else if target.Type == networkv1alpha1.TargetTypeService {
+			if problems := validation.IsDNS1123Label(defaultNS); len(problems) > 0 {
+				return fmt.Errorf("TrafficCheck namespace is invalid: %s", strings.Join(problems, ", "))
+			}
+		}
+		if target.Path != "" && !probePathPattern.MatchString(target.Path) {
+			return fmt.Errorf("target %q path contains unsupported characters", target.Name)
+		}
+	}
+	return nil
+}
+
+func (r *TrafficCheckReconciler) getOrCreateProbeJob(ctx context.Context, tc *networkv1alpha1.TrafficCheck, jobName string) (*batchv1.Job, bool, error) {
 	logger := log.FromContext(ctx)
 	var existingJob batchv1.Job
 	err := r.Get(ctx, client.ObjectKey{Namespace: tc.Namespace, Name: jobName}, &existingJob)
@@ -291,12 +409,12 @@ func (r *TrafficCheckReconciler) getOrCreateProbeJob(ctx context.Context, tc *ne
 			logger.Info("Re-run requested via annotation; deleting existing probe job", "job", jobName)
 			r.setReconciledCondition(tc, metav1.ConditionFalse, "ProbeRunning", "A probe rerun is in progress")
 			if updateErr := r.Status().Update(ctx, tc); updateErr != nil {
-				return nil, ctrl.Result{}, false, updateErr
+				return nil, false, updateErr
 			}
 			if delErr := r.Delete(ctx, &existingJob, client.PropagationPolicy(metav1.DeletePropagationBackground)); delErr != nil && !apierrors.IsNotFound(delErr) {
-				return nil, ctrl.Result{}, false, delErr
+				return nil, false, delErr
 			}
-			return nil, ctrl.Result{RequeueAfter: 1 * time.Second}, true, nil
+			return nil, true, nil
 		}
 		// Clear the one-shot re-run request once the previous job is gone.
 		if tc.Annotations != nil {
@@ -307,7 +425,7 @@ func (r *TrafficCheckReconciler) getOrCreateProbeJob(ctx context.Context, tc *ne
 				delete(tc.Annotations, networkv1alpha1.AnnotationReconcile)
 			}
 			if updateErr := r.Update(ctx, tc); updateErr != nil {
-				return nil, ctrl.Result{}, false, updateErr
+				return nil, false, updateErr
 			}
 		}
 	}
@@ -316,32 +434,32 @@ func (r *TrafficCheckReconciler) getOrCreateProbeJob(ctx context.Context, tc *ne
 	if apierrors.IsNotFound(err) {
 		if !rerunRequested && (tc.Status.JobGeneration == tc.Generation || (tc.Status.ObservedGeneration == tc.Generation && len(tc.Status.Results) > 0)) {
 			log.FromContext(ctx).Info("Probe Job for this generation is already gone; not recreating it", "job", jobName)
-			return nil, ctrl.Result{}, true, nil
+			return nil, true, nil
 		}
 
 		job := r.buildProbeJob(tc, jobName)
 		if err := ctrl.SetControllerReference(tc, job, r.Scheme); err != nil {
-			return nil, ctrl.Result{}, false, err
+			return nil, false, err
 		}
 
 		log.FromContext(ctx).Info("Creating probe job", "job", jobName, "ttl", *job.Spec.TTLSecondsAfterFinished)
 		if err := r.Create(ctx, job); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				return nil, ctrl.Result{RequeueAfter: 2 * time.Second}, true, nil
+				return nil, true, nil
 			}
-			return nil, ctrl.Result{}, false, err
+			return nil, false, err
 		}
 		tc.Status.JobGeneration = tc.Generation
 		r.setReconciledCondition(tc, metav1.ConditionFalse, "ProbeRunning", "Probe is running for the current generation")
 		if err := r.Status().Update(ctx, tc); err != nil {
-			return nil, ctrl.Result{}, false, err
+			return nil, false, err
 		}
-		return nil, ctrl.Result{RequeueAfter: 3 * time.Second}, true, nil
+		return nil, true, nil
 	} else if err != nil {
-		return nil, ctrl.Result{}, false, err
+		return nil, false, err
 	}
 
-	return &existingJob, ctrl.Result{}, false, nil
+	return &existingJob, false, nil
 }
 
 func isReconciliationStopped(tc *networkv1alpha1.TrafficCheck) bool {
@@ -420,6 +538,7 @@ func (r *TrafficCheckReconciler) buildProbeJob(tc *networkv1alpha1.TrafficCheck,
 		Spec: batchv1.JobSpec{
 			TTLSecondsAfterFinished: ptr.To(ttl),
 			BackoffLimit:            ptr.To(int32(0)),
+			ActiveDeadlineSeconds:   ptr.To(probeActiveDeadlineSeconds),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: labels,
@@ -428,6 +547,7 @@ func (r *TrafficCheckReconciler) buildProbeJob(tc *networkv1alpha1.TrafficCheck,
 					ServiceAccountName:           tc.Spec.ServiceAccountName,
 					AutomountServiceAccountToken: ptr.To(false),
 					RestartPolicy:                corev1.RestartPolicyNever,
+					ActiveDeadlineSeconds:        ptr.To(probeActiveDeadlineSeconds),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot: ptr.To(true),
 						RunAsUser:    ptr.To(int64(65534)), // nobody
@@ -441,6 +561,16 @@ func (r *TrafficCheckReconciler) buildProbeJob(tc *networkv1alpha1.TrafficCheck,
 							Name:    "probe",
 							Image:   image,
 							Command: []string{"/bin/sh", "-c", strings.Join(scriptLines, "; ")},
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("10m"),
+									corev1.ResourceMemory: resource.MustParse("32Mi"),
+								},
+								Limits: corev1.ResourceList{
+									corev1.ResourceCPU:    resource.MustParse("500m"),
+									corev1.ResourceMemory: resource.MustParse("128Mi"),
+								},
+							},
 							SecurityContext: &corev1.SecurityContext{
 								AllowPrivilegeEscalation: ptr.To(false),
 								ReadOnlyRootFilesystem:   ptr.To(true),
@@ -475,7 +605,7 @@ func buildTargetCommand(t networkv1alpha1.TargetEndpoint, defaultNS string) stri
 		if path == "" {
 			path = "/"
 		}
-		url := fmt.Sprintf("%s://%s:%d%s", scheme, host, t.Port, path)
+		url := fmt.Sprintf("%s://%s%s", scheme, net.JoinHostPort(host, strconv.Itoa(int(t.Port))), path)
 		insecureFlag := ""
 		if proto == networkv1alpha1.ProtocolHTTPS && t.InsecureSkipVerify {
 			insecureFlag = "-k "
@@ -499,7 +629,7 @@ func buildTargetCommand(t networkv1alpha1.TargetEndpoint, defaultNS string) stri
 			timeout, insecureFlag, shellQuote(url), expected, condition, expected, resultLine(t, proto, url),
 		)
 	default: // TCP or UDP
-		addr := fmt.Sprintf("%s:%d", host, t.Port)
+		addr := net.JoinHostPort(host, strconv.Itoa(int(t.Port)))
 		if proto == networkv1alpha1.ProtocolUDP {
 			return fmt.Sprintf(
 				`if ! command -v nc >/dev/null 2>&1; then outcome=error; message="netcat not found"; `+
@@ -552,14 +682,15 @@ func targetProtocol(t networkv1alpha1.TargetEndpoint) networkv1alpha1.ProtocolTy
 func targetAddress(t networkv1alpha1.TargetEndpoint, defaultNS string) string {
 	host := resolveHost(t, defaultNS)
 	proto := targetProtocol(t)
+	hostPort := net.JoinHostPort(host, strconv.Itoa(int(t.Port)))
 	if proto == networkv1alpha1.ProtocolHTTP || proto == networkv1alpha1.ProtocolHTTPS {
 		path := t.Path
 		if path == "" {
 			path = "/"
 		}
-		return fmt.Sprintf("%s://%s:%d%s", strings.ToLower(string(proto)), host, t.Port, path)
+		return fmt.Sprintf("%s://%s%s", strings.ToLower(string(proto)), hostPort, path)
 	}
-	return fmt.Sprintf("%s:%d", host, t.Port)
+	return hostPort
 }
 
 func resolveHost(t networkv1alpha1.TargetEndpoint, defaultNS string) string {
@@ -568,7 +699,7 @@ func resolveHost(t networkv1alpha1.TargetEndpoint, defaultNS string) string {
 		if ns == "" {
 			ns = defaultNS
 		}
-		return fmt.Sprintf("%s.%s.svc.cluster.local", t.Host, ns)
+		return fmt.Sprintf("%s.%s.svc", t.Host, ns)
 	}
 	return t.Host
 }
@@ -594,7 +725,9 @@ func (r *TrafficCheckReconciler) readPodLogs(ctx context.Context, pod *corev1.Po
 	if r.LogReader != nil {
 		return r.LogReader(ctx, pod.Namespace, pod.Name)
 	}
-	req := r.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{})
+	req := r.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
+		LimitBytes: ptr.To(probeLogLimitBytes),
+	})
 	stream, err := req.Stream(ctx)
 	if err != nil {
 		return "", err
@@ -606,7 +739,7 @@ func (r *TrafficCheckReconciler) readPodLogs(ctx context.Context, pod *corev1.Po
 	}()
 
 	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, stream); err != nil {
+	if _, err := io.Copy(&buf, io.LimitReader(stream, probeLogLimitBytes)); err != nil {
 		return "", err
 	}
 	return buf.String(), nil
