@@ -5,11 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strings"
 
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -30,7 +26,6 @@ const (
 	defaultProbeImageEnv = operatorconfig.ProbeImageConfigMapKey
 	configMapNameEnv     = operatorconfig.ConfigMapNameEnvironmentVar
 	podNamespaceEnv      = operatorconfig.PodNamespaceEnvironmentVar
-	helmReleaseNameEnv   = operatorconfig.HelmReleaseEnvironmentVar
 )
 
 var (
@@ -83,23 +78,25 @@ func defaultSetupReconciler(mgr ctrl.Manager, clientset kubernetes.Interface) er
 		return err
 	}
 
-	defaultProbeImage, err := ensureProbeConfigMap(
+	probeSettings, err := ensureProbeConfigMap(
 		context.Background(),
 		clientset,
 		settings.Namespace,
 		settings.ConfigMapName,
 		settings.DefaultProbeImage,
-		settings.HelmReleaseName,
 	)
 	if err != nil {
 		return err
 	}
 
 	if err := (&controller.TrafficCheckReconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		Clientset:         clientset,
-		DefaultProbeImage: defaultProbeImage,
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		Clientset:               clientset,
+		DefaultProbeImage:       probeSettings.DefaultProbeImage,
+		ProbeJobSettings:        &probeSettings,
+		ProbeConfigMapName:      settings.ConfigMapName,
+		ProbeConfigMapNamespace: settings.Namespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "TrafficCheck")
 		return err
@@ -110,41 +107,18 @@ func defaultSetupReconciler(mgr ctrl.Manager, clientset kubernetes.Interface) er
 func ensureProbeConfigMap(
 	ctx context.Context,
 	clientset kubernetes.Interface,
-	namespace, name, defaultImage, helmReleaseName string,
-) (string, error) {
-	configMaps := clientset.CoreV1().ConfigMaps(namespace)
-	configMap, err := configMaps.Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		labels := map[string]string{"app.kubernetes.io/managed-by": "traffic-operator"}
-		annotations := map[string]string{}
-		if helmReleaseName != "" {
-			labels["app.kubernetes.io/managed-by"] = "Helm"
-			labels["app.kubernetes.io/instance"] = helmReleaseName
-			annotations["meta.helm.sh/release-name"] = helmReleaseName
-			annotations["meta.helm.sh/release-namespace"] = namespace
-		}
-		configMap, err = configMaps.Create(ctx, &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        name,
-				Namespace:   namespace,
-				Labels:      labels,
-				Annotations: annotations,
-			},
-			Data: map[string]string{defaultProbeImageEnv: defaultImage},
-		}, metav1.CreateOptions{})
-		if apierrors.IsAlreadyExists(err) {
-			configMap, err = configMaps.Get(ctx, name, metav1.GetOptions{})
-		}
-	}
+	namespace, name, defaultImage string,
+) (operatorconfig.ProbeJobSettings, error) {
+	configMap, err := operatorconfig.GetOrCreateProbeConfigMap(ctx, clientset, namespace, name, defaultImage)
 	if err != nil {
-		return "", fmt.Errorf("get or create probe ConfigMap %s/%s: %w", namespace, name, err)
+		return operatorconfig.ProbeJobSettings{}, err
 	}
 
-	image := strings.TrimSpace(configMap.Data[defaultProbeImageEnv])
-	if image == "" {
-		return "", fmt.Errorf("probe ConfigMap %s/%s has no %s value", namespace, name, defaultProbeImageEnv)
+	settings, err := operatorconfig.LoadProbeJobSettings(configMap.Data)
+	if err != nil {
+		return operatorconfig.ProbeJobSettings{}, fmt.Errorf("invalid probe ConfigMap %s/%s: %w", namespace, name, err)
 	}
-	return image, nil
+	return settings, nil
 }
 
 func defaultSetupHealthChecks(mgr ctrl.Manager) error {

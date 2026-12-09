@@ -17,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -28,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	networkv1alpha1 "github.com/djkormo/traffic-operator/api/v1alpha1"
+	operatorconfig "github.com/djkormo/traffic-operator/internal/config"
 )
 
 const (
@@ -49,9 +49,12 @@ var probePathPattern = regexp.MustCompile(`^/[A-Za-z0-9._~/%-]*$`)
 
 type TrafficCheckReconciler struct {
 	client.Client
-	Scheme            *runtime.Scheme
-	Clientset         kubernetes.Interface
-	DefaultProbeImage string
+	Scheme                  *runtime.Scheme
+	Clientset               kubernetes.Interface
+	DefaultProbeImage       string
+	ProbeJobSettings        *operatorconfig.ProbeJobSettings
+	ProbeConfigMapName      string
+	ProbeConfigMapNamespace string
 	// LogReader overrides pod log fetching in tests. If nil, Clientset is used.
 	LogReader func(ctx context.Context, namespace, podName string) (string, error)
 }
@@ -136,7 +139,7 @@ func (r *TrafficCheckReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// 4. Find the Pod created by this Job and read its logs.
-	probePod, err := r.findJobPod(ctx, tc.Namespace, jobName)
+	probePod, err := r.findJobPod(ctx, existingJob)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -437,7 +440,11 @@ func (r *TrafficCheckReconciler) getOrCreateProbeJob(ctx context.Context, tc *ne
 			return nil, true, nil
 		}
 
-		job := r.buildProbeJob(tc, jobName)
+		probeSettings, err := r.loadProbeJobSettings(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		job := r.buildProbeJobWithSettings(tc, jobName, probeSettings)
 		if err := ctrl.SetControllerReference(tc, job, r.Scheme); err != nil {
 			return nil, false, err
 		}
@@ -509,6 +516,15 @@ func isReRunRequested(tc *networkv1alpha1.TrafficCheck) bool {
 }
 
 func (r *TrafficCheckReconciler) buildProbeJob(tc *networkv1alpha1.TrafficCheck, name string) *batchv1.Job {
+	return r.buildProbeJobWithSettings(tc, name, r.defaultProbeJobSettings())
+}
+
+func (r *TrafficCheckReconciler) buildProbeJobWithSettings(
+	tc *networkv1alpha1.TrafficCheck,
+	name string,
+	probeSettings operatorconfig.ProbeJobSettings,
+) *batchv1.Job {
+
 	labels := make(map[string]string, len(tc.Spec.PodLabels)+1)
 	for k, v := range tc.Spec.PodLabels {
 		labels[k] = v
@@ -520,7 +536,10 @@ func (r *TrafficCheckReconciler) buildProbeJob(tc *networkv1alpha1.TrafficCheck,
 		scriptLines = append(scriptLines, buildTargetCommand(t, tc.Namespace))
 	}
 
-	image := tc.Spec.ProbeImage
+	image := probeSettings.DefaultProbeImage
+	if tc.Spec.ProbeImage != "" {
+		image = tc.Spec.ProbeImage
+	}
 	if image == "" {
 		image = r.DefaultProbeImage
 	}
@@ -548,42 +567,66 @@ func (r *TrafficCheckReconciler) buildProbeJob(tc *networkv1alpha1.TrafficCheck,
 					AutomountServiceAccountToken: ptr.To(false),
 					RestartPolicy:                corev1.RestartPolicyNever,
 					ActiveDeadlineSeconds:        ptr.To(probeActiveDeadlineSeconds),
-					SecurityContext: &corev1.PodSecurityContext{
-						RunAsNonRoot: ptr.To(true),
-						RunAsUser:    ptr.To(int64(65534)), // nobody
-						RunAsGroup:   ptr.To(int64(65534)),
-						SeccompProfile: &corev1.SeccompProfile{
-							Type: corev1.SeccompProfileTypeRuntimeDefault,
-						},
-					},
+					SecurityContext:              &probeSettings.PodSecurityContext,
 					Containers: []corev1.Container{
 						{
-							Name:    "probe",
-							Image:   image,
-							Command: []string{"/bin/sh", "-c", strings.Join(scriptLines, "; ")},
-							Resources: corev1.ResourceRequirements{
-								Requests: corev1.ResourceList{
-									corev1.ResourceCPU:    resource.MustParse("10m"),
-									corev1.ResourceMemory: resource.MustParse("32Mi"),
-								},
-								Limits: corev1.ResourceList{
-									corev1.ResourceCPU:    resource.MustParse("500m"),
-									corev1.ResourceMemory: resource.MustParse("128Mi"),
-								},
-							},
-							SecurityContext: &corev1.SecurityContext{
-								AllowPrivilegeEscalation: ptr.To(false),
-								ReadOnlyRootFilesystem:   ptr.To(true),
-								Capabilities: &corev1.Capabilities{
-									Drop: []corev1.Capability{"ALL"},
-								},
-							},
+							Name:            "probe",
+							Image:           image,
+							Command:         []string{"/bin/sh", "-c", strings.Join(scriptLines, "; ")},
+							Resources:       probeSettings.Resources,
+							SecurityContext: &probeSettings.ContainerSecurityContext,
 						},
 					},
 				},
 			},
 		},
 	}
+}
+
+func (r *TrafficCheckReconciler) loadProbeJobSettings(ctx context.Context) (operatorconfig.ProbeJobSettings, error) {
+	if r.ProbeConfigMapName == "" && r.ProbeConfigMapNamespace == "" {
+		return r.defaultProbeJobSettings(), nil
+	}
+	if r.ProbeConfigMapName == "" || r.ProbeConfigMapNamespace == "" || r.Clientset == nil {
+		return operatorconfig.ProbeJobSettings{}, fmt.Errorf("probe ConfigMap lookup is not fully configured")
+	}
+
+	configMap, err := operatorconfig.GetOrCreateProbeConfigMap(
+		ctx,
+		r.Clientset,
+		r.ProbeConfigMapNamespace,
+		r.ProbeConfigMapName,
+		r.DefaultProbeImage,
+	)
+	if err != nil {
+		return operatorconfig.ProbeJobSettings{}, fmt.Errorf(
+			"load or create probe ConfigMap %s/%s before creating a Job: %w",
+			r.ProbeConfigMapNamespace,
+			r.ProbeConfigMapName,
+			err,
+		)
+	}
+	settings, err := operatorconfig.LoadProbeJobSettings(configMap.Data)
+	if err != nil {
+		return operatorconfig.ProbeJobSettings{}, fmt.Errorf(
+			"invalid probe ConfigMap %s/%s: %w",
+			r.ProbeConfigMapNamespace,
+			r.ProbeConfigMapName,
+			err,
+		)
+	}
+	return settings, nil
+}
+
+func (r *TrafficCheckReconciler) defaultProbeJobSettings() operatorconfig.ProbeJobSettings {
+	settings := operatorconfig.DefaultProbeJobSettings()
+	if r.ProbeJobSettings != nil {
+		settings = *r.ProbeJobSettings
+	}
+	if settings.DefaultProbeImage == "" && r.DefaultProbeImage != "" {
+		settings.DefaultProbeImage = r.DefaultProbeImage
+	}
+	return settings
 }
 
 func buildTargetCommand(t networkv1alpha1.TargetEndpoint, defaultNS string) string {
@@ -704,21 +747,47 @@ func resolveHost(t networkv1alpha1.TargetEndpoint, defaultNS string) string {
 	return t.Host
 }
 
-func (r *TrafficCheckReconciler) findJobPod(ctx context.Context, ns, jobName string) (*corev1.Pod, error) {
+func (r *TrafficCheckReconciler) findJobPod(ctx context.Context, job *batchv1.Job) (*corev1.Pod, error) {
+	if job == nil || job.UID == "" {
+		return nil, fmt.Errorf("job has no UID; cannot identify its pod")
+	}
+
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(ns), client.MatchingLabels{"job-name": jobName}); err != nil {
+	if err := r.List(
+		ctx,
+		&pods,
+		client.InNamespace(job.Namespace),
+		client.MatchingLabels{"job-name": job.Name},
+	); err != nil {
 		return nil, err
 	}
-	if len(pods.Items) == 0 {
-		return nil, fmt.Errorf("no pod found for job %s/%s", ns, jobName)
-	}
-	latestPod := &pods.Items[0]
-	for i := 1; i < len(pods.Items); i++ {
-		if pods.Items[i].CreationTimestamp.After(latestPod.CreationTimestamp.Time) {
-			latestPod = &pods.Items[i]
+	var latestPod *corev1.Pod
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !podOwnedByJob(pod, job) {
+			continue
+		}
+		if latestPod == nil || pod.CreationTimestamp.After(latestPod.CreationTimestamp.Time) {
+			latestPod = pod
 		}
 	}
+	if latestPod == nil {
+		return nil, fmt.Errorf("no pod owned by job %s/%s found", job.Namespace, job.Name)
+	}
 	return latestPod, nil
+}
+
+func podOwnedByJob(pod *corev1.Pod, job *batchv1.Job) bool {
+	for _, owner := range pod.OwnerReferences {
+		if owner.APIVersion == batchv1.SchemeGroupVersion.String() &&
+			owner.Kind == "Job" &&
+			owner.Name == job.Name &&
+			owner.UID == job.UID &&
+			owner.Controller != nil && *owner.Controller {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *TrafficCheckReconciler) readPodLogs(ctx context.Context, pod *corev1.Pod) (logs string, err error) {

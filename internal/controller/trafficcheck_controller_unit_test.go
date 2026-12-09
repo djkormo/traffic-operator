@@ -16,14 +16,17 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
+	kubernetesfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -31,10 +34,21 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	networkv1alpha1 "github.com/djkormo/traffic-operator/api/v1alpha1"
+	operatorconfig "github.com/djkormo/traffic-operator/internal/config"
 )
 
 type failingListClient struct {
 	client.Client
+}
+
+func jobOwnerReference(job *batchv1.Job) metav1.OwnerReference {
+	return metav1.OwnerReference{
+		APIVersion: batchv1.SchemeGroupVersion.String(),
+		Kind:       "Job",
+		Name:       job.Name,
+		UID:        job.UID,
+		Controller: ptr.To(true),
+	}
 }
 
 func (f failingListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
@@ -192,6 +206,8 @@ func TestInvalidTargetCountProducesBoundedStatus(t *testing.T) {
 }
 
 func TestReadPodLogsLimitBytes(t *testing.T) {
+	const namespace = "default"
+
 	limitQuery := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		limitQuery <- req.URL.Query().Get("limitBytes")
@@ -204,7 +220,7 @@ func TestReadPodLogsLimitBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	reconciler := &TrafficCheckReconciler{Clientset: clientset}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: "default"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: namespace}}
 	logs, err := reconciler.readPodLogs(context.Background(), pod)
 	if err != nil {
 		t.Fatal(err)
@@ -253,7 +269,7 @@ func TestBuildProbeJobSetsResourceAndTimeLimits(t *testing.T) {
 		Spec: networkv1alpha1.TrafficCheckSpec{
 			Targets: []networkv1alpha1.TargetEndpoint{{
 				Name: testTargetName, Type: networkv1alpha1.TargetTypeExternal,
-				Host: "probe.example", Port: 443,
+				Host: testExampleHost, Port: 443,
 			}},
 		},
 	}
@@ -280,6 +296,130 @@ func TestBuildProbeJobSetsResourceAndTimeLimits(t *testing.T) {
 	}
 }
 
+func TestBuildProbeJobUsesConfiguredResourcesAndSecurityContexts(t *testing.T) {
+	settings := operatorconfig.DefaultProbeJobSettings()
+	settings.DefaultProbeImage = "custom/probe:v2"
+	settings.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("25m")
+	settings.PodSecurityContext.RunAsUser = ptr.To(int64(10001))
+	settings.ContainerSecurityContext.ReadOnlyRootFilesystem = ptr.To(true)
+	tc := &networkv1alpha1.TrafficCheck{
+		ObjectMeta: metav1.ObjectMeta{Name: "configured-probe", Namespace: "default"},
+		Spec: networkv1alpha1.TrafficCheckSpec{
+			Targets: []networkv1alpha1.TargetEndpoint{{
+				Name: testTargetName, Type: networkv1alpha1.TargetTypeExternal,
+				Host: testExampleHost, Port: 443,
+			}},
+		},
+	}
+
+	job := (&TrafficCheckReconciler{ProbeJobSettings: &settings}).buildProbeJob(tc, "probe-job")
+	podSpec := job.Spec.Template.Spec
+	container := podSpec.Containers[0]
+	if container.Image != "custom/probe:v2" {
+		t.Errorf("probe image = %q, want custom/probe:v2", container.Image)
+	}
+	if got := quantityString(container.Resources.Requests, corev1.ResourceCPU); got != "25m" {
+		t.Errorf("CPU request = %s, want 25m", got)
+	}
+	if podSpec.SecurityContext.RunAsUser == nil || *podSpec.SecurityContext.RunAsUser != 10001 {
+		t.Errorf("pod runAsUser = %v, want 10001", podSpec.SecurityContext.RunAsUser)
+	}
+	if container.SecurityContext.ReadOnlyRootFilesystem == nil ||
+		!*container.SecurityContext.ReadOnlyRootFilesystem {
+		t.Error("expected configured read-only root filesystem")
+	}
+}
+
+func TestLoadProbeJobSettingsReadsCurrentConfigMap(t *testing.T) {
+	const (
+		configNamespace = "operator-system"
+		configName      = "probe-config"
+	)
+	data, err := operatorconfig.DefaultProbeConfigMapData(testNetshootImg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: configName, Namespace: configNamespace},
+		Data:       data,
+	}
+	clientset := kubernetesfake.NewSimpleClientset(configMap)
+	reconciler := &TrafficCheckReconciler{
+		Clientset:               clientset,
+		ProbeConfigMapName:      configName,
+		ProbeConfigMapNamespace: configNamespace,
+	}
+
+	first, err := reconciler.loadProbeJobSettings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := clientset.CoreV1().ConfigMaps(configNamespace).Get(
+		context.Background(),
+		configName,
+		metav1.GetOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated.Data[operatorconfig.ProbeImageConfigMapKey] = "custom/probe:updated"
+	if _, err := clientset.CoreV1().ConfigMaps(configNamespace).Update(
+		context.Background(),
+		updated,
+		metav1.UpdateOptions{},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := reconciler.loadProbeJobSettings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.DefaultProbeImage == second.DefaultProbeImage ||
+		second.DefaultProbeImage != "custom/probe:updated" {
+		t.Fatalf("expected updated ConfigMap image, got first=%q second=%q",
+			first.DefaultProbeImage, second.DefaultProbeImage)
+	}
+}
+
+func TestLoadProbeJobSettingsCreatesMissingConfigMap(t *testing.T) {
+	const (
+		configNamespace = "operator-system"
+		configName      = "probe-config"
+	)
+	clientset := kubernetesfake.NewSimpleClientset()
+	reconciler := &TrafficCheckReconciler{
+		Clientset:               clientset,
+		DefaultProbeImage:       testNetshootImg,
+		ProbeConfigMapName:      configName,
+		ProbeConfigMapNamespace: configNamespace,
+	}
+
+	settings, err := reconciler.loadProbeJobSettings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.DefaultProbeImage != testNetshootImg {
+		t.Errorf("default probe image = %q, want %q", settings.DefaultProbeImage, testNetshootImg)
+	}
+	configMap, err := clientset.CoreV1().ConfigMaps(configNamespace).Get(
+		context.Background(),
+		configName,
+		metav1.GetOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configMap.Labels["app.kubernetes.io/managed-by"] != "traffic-operator" {
+		t.Errorf("ConfigMap managed-by = %q, want traffic-operator", configMap.Labels["app.kubernetes.io/managed-by"])
+	}
+	if configMap.Data[operatorconfig.ProbeResourcesConfigMapKey] == "" ||
+		configMap.Data[operatorconfig.ProbePodSecurityConfigMapKey] == "" ||
+		configMap.Data[operatorconfig.ProbeContainerSecurityConfigMapKey] == "" {
+		t.Fatal("expected created ConfigMap to contain probe resources and security settings")
+	}
+}
+
 func TestResolveHostUsesClusterDomainIndependentServiceName(t *testing.T) {
 	service := networkv1alpha1.TargetEndpoint{
 		Type: networkv1alpha1.TargetTypeService, Host: "database",
@@ -300,7 +440,7 @@ func TestPendingJobDoesNotRequestPolling(t *testing.T) {
 		Spec: networkv1alpha1.TrafficCheckSpec{
 			Targets: []networkv1alpha1.TargetEndpoint{{
 				Name: testTargetName, Type: networkv1alpha1.TargetTypeExternal,
-				Host: "probe.example", Port: 443,
+				Host: testExampleHost, Port: 443,
 			}},
 		},
 	}
@@ -567,27 +707,45 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 	Describe("findJobPod", func() {
 		It("returns error when no pods exist for job", func() {
 			r := &TrafficCheckReconciler{Client: k8sClient}
-			_, err := r.findJobPod(ctx, unitNamespace, "non-existent-job-xyz")
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "non-existent-job-xyz",
+					Namespace: unitNamespace,
+					UID:       "job-uid",
+				},
+			}
+			_, err := r.findJobPod(ctx, job)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("no pod found for job"))
+			Expect(err.Error()).To(ContainSubstring("no pod owned by job"))
 		})
 
 		It("handles findJobPod list error and selects latest pod correctly", func() {
+			const jobName = "multi-job"
+
 			failingClient := failingListClient{Client: k8sClient}
 			rFail := &TrafficCheckReconciler{Client: failingClient}
-			_, err := rFail.findJobPod(ctx, unitNamespace, "job-xyz")
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      jobName,
+					Namespace: unitNamespace,
+					UID:       "job-uid",
+				},
+			}
+			_, err := rFail.findJobPod(ctx, job)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(Equal("simulated list failure"))
 
 			tOld := metav1.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 			tNew := metav1.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC)
+			tNewest := metav1.Date(2025, 1, 3, 0, 0, 0, 0, time.UTC)
 			podList := &corev1.PodList{
 				Items: []corev1.Pod{
 					{
 						ObjectMeta: metav1.ObjectMeta{
 							Name:              "pod-older",
 							Namespace:         unitNamespace,
-							Labels:            map[string]string{testLabelJobName: "multi-job"},
+							Labels:            map[string]string{testLabelJobName: jobName},
+							OwnerReferences:   []metav1.OwnerReference{jobOwnerReference(job)},
 							CreationTimestamp: tOld,
 						},
 					},
@@ -595,15 +753,31 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 						ObjectMeta: metav1.ObjectMeta{
 							Name:              "pod-newer",
 							Namespace:         unitNamespace,
-							Labels:            map[string]string{testLabelJobName: "multi-job"},
+							Labels:            map[string]string{testLabelJobName: jobName},
+							OwnerReferences:   []metav1.OwnerReference{jobOwnerReference(job)},
 							CreationTimestamp: tNew,
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "pod-spoofed",
+							Namespace: unitNamespace,
+							Labels:    map[string]string{testLabelJobName: jobName},
+							OwnerReferences: []metav1.OwnerReference{{
+								APIVersion: batchv1.SchemeGroupVersion.String(),
+								Kind:       "Job",
+								Name:       jobName,
+								UID:        "another-job-uid",
+								Controller: ptr.To(true),
+							}},
+							CreationTimestamp: tNewest,
 						},
 					},
 				},
 			}
 			fakeCl := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithLists(podList).Build()
 			rFake := &TrafficCheckReconciler{Client: fakeCl}
-			pod, err := rFake.findJobPod(ctx, unitNamespace, "multi-job")
+			pod, err := rFake.findJobPod(ctx, job)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pod.Name).To(Equal("pod-newer"))
 		})
@@ -951,6 +1125,9 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 					Name:      jobName + "-pod",
 					Namespace: unitNamespace,
 					Labels:    map[string]string{testLabelJobName: jobName},
+					OwnerReferences: []metav1.OwnerReference{
+						jobOwnerReference(&job),
+					},
 				},
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{{Name: testContainerProbe, Image: testNetshootImg}},
@@ -1097,6 +1274,9 @@ var _ = Describe("TrafficCheck Controller Unit Tests and Edge Cases", func() {
 					Name:      jobName + "-pod",
 					Namespace: unitNamespace,
 					Labels:    map[string]string{testLabelJobName: jobName},
+					OwnerReferences: []metav1.OwnerReference{
+						jobOwnerReference(&job),
+					},
 				},
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{{Name: testContainerProbe, Image: testNetshootImg}},

@@ -46,6 +46,9 @@ var _ = Describe("TrafficCheck Controller", func() {
 				Name:      jobName + "-pod",
 				Namespace: namespace,
 				Labels:    map[string]string{testLabelJobName: jobName},
+				OwnerReferences: []metav1.OwnerReference{
+					jobOwnerReference(&job),
+				},
 			},
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{Name: testContainerProbe, Image: testNetshootImg}},
