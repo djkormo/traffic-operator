@@ -7,6 +7,36 @@ entries:
       artifacthub.io/operator: "true"
       artifacthub.io/prerelease: "false"
     apiVersion: v2
+    appVersion: 0.0.6
+    created: "2026-12-10T07:56:27.643024816Z"
+    description: A Helm chart for traffic-operator, a Kubernetes Operator for automated
+      network connectivity validation
+    digest: e716c8d9e6620123719400b02daef82855c2d9abbcd9065e97b137d6ebb12ee6
+    home: https://github.com/djkormo/traffic-operator
+    icon: https://raw.githubusercontent.com/djkormo/traffic-operator/master/docs/icon.png
+    keywords:
+    - traffic-operator
+    - kubernetes
+    - networking
+    - connectivity
+    - probe
+    - operator
+    maintainers:
+    - name: djkormo
+      url: https://github.com/djkormo
+    name: traffic-operator
+    sources:
+    - https://github.com/djkormo/traffic-operator
+    type: application
+    urls:
+    - https://github.com/djkormo/traffic-operator/releases/download/traffic-operator-0.6.0/traffic-operator-0.6.0.tgz
+    version: 0.6.0
+  - annotations:
+      artifacthub.io/category: networking
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/operator: "true"
+      artifacthub.io/prerelease: "false"
+    apiVersion: v2
     appVersion: 0.0.5
     created: "2026-11-25T22:05:37.949716203Z"
     description: A Helm chart for traffic-operator, a Kubernetes Operator for automated
@@ -151,4 +181,4 @@ entries:
     urls:
     - https://github.com/djkormo/traffic-operator/releases/download/traffic-operator-0.1.0/traffic-operator-0.1.0.tgz
     version: 0.1.0
-generated: "2026-11-25T22:05:37.949731626Z"
+generated: "2026-12-10T07:56:27.643038743Z"
