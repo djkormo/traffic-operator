@@ -1,6 +1,6 @@
 # traffic-operator
 
-![Version: 0.5.0](https://img.shields.io/badge/Version-0.5.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.0.5](https://img.shields.io/badge/AppVersion-0.0.5-informational?style=flat-square)
+![Version: 0.6.0](https://img.shields.io/badge/Version-0.6.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.0.6](https://img.shields.io/badge/AppVersion-0.0.6-informational?style=flat-square)
 
 A Helm chart for traffic-operator, a Kubernetes Operator for automated network connectivity validation
 
@@ -151,6 +151,9 @@ helm uninstall traffic-operator --namespace traffic-operator-system
 | serviceAccount.name | string | `""` | The name of the service account to use. If not set and create is true, a name is generated using the fullname template |
 | leaderElection.enabled | bool | `true` | Enable leader election for the operator controller manager |
 | probe.defaultImage | string | `"nicolaka/netshoot:latest"` | Default image used for TrafficCheck probe jobs (overridden by spec.probeImage). |
+| probe.resources | object | `{"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"10m","memory":"32Mi"}}` | CPU and memory requests/limits for probe containers. |
+| probe.podSecurityContext | object | `{"runAsGroup":65534,"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}}` | Pod security context for probes. runAsNonRoot and RuntimeDefault seccomp are required. |
+| probe.containerSecurityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true}` | Container security context. Privilege escalation, writable root filesystems, and added capabilities are rejected. |
 | probe.enabled | bool | `true` | Enable health check probes |
 | probe.port | int | `8081` | Port for health probes (:8081) |
 | livenessProbe | object | `{"httpGet":{"path":"/healthz","port":8081},"initialDelaySeconds":15,"periodSeconds":20}` | Liveness probe configuration |

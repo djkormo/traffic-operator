@@ -59,7 +59,7 @@ helm install traffic-operator ./charts/traffic-operator \
   --create-namespace
 ```
 
-The chart stores the default probe-job image in a dedicated ConfigMap. Configure it with Helm values such as `--set probe.defaultImage=registry.example.com/netshoot:v1`; an individual `TrafficCheck` can override it with `spec.probeImage`.
+The chart stores probe-job settings in a dedicated ConfigMap. Configure the image with `probe.defaultImage`; configure probe container requests and limits with `probe.resources`, and safe UID/GID values with `probe.podSecurityContext`. Settings are read for each newly created probe Job, so ConfigMap changes need no operator restart; already-running Jobs are unaffected. Security invariants remain enforced: probes must run as non-root with RuntimeDefault seccomp, no privilege escalation, a read-only root filesystem, and all capabilities dropped. An individual `TrafficCheck` can still override the image with `spec.probeImage`.
 
 ### Verify Deployment
 

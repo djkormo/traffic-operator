@@ -10,3 +10,6 @@ metadata:
     meta.helm.sh/release-namespace: {{ .Release.Namespace | quote }}
 data:
   DEFAULT_PROBE_IMAGE: {{ .Values.probe.defaultImage | quote }}
+  PROBE_RESOURCES: {{ .Values.probe.resources | toJson | quote }}
+  PROBE_POD_SECURITY_CONTEXT: {{ .Values.probe.podSecurityContext | toJson | quote }}
+  PROBE_CONTAINER_SECURITY_CONTEXT: {{ .Values.probe.containerSecurityContext | toJson | quote }}

@@ -75,6 +75,28 @@ leaderElection:
 probe:
   # -- Default image used for TrafficCheck probe jobs (overridden by spec.probeImage).
   defaultImage: nicolaka/netshoot:latest
+  # -- CPU and memory requests/limits for probe containers.
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 500m
+      memory: 128Mi
+  # -- Pod security context for probes. runAsNonRoot and RuntimeDefault seccomp are required.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  # -- Container security context. Privilege escalation, writable root filesystems, and added capabilities are rejected.
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
   # -- Enable health check probes
   enabled: true
   # -- Port for health probes (:8081)
