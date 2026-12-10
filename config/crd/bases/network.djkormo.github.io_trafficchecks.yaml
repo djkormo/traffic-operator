@@ -91,24 +91,32 @@ spec:
                     host:
                       description: Host is the Service name (for KubernetesService)
                         or FQDN/IP (for External).
+                      maxLength: 253
                       minLength: 1
+                      pattern: ^(([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?|[0-9A-Fa-f:]+)$
                       type: string
                     insecureSkipVerify:
                       description: InsecureSkipVerify skips TLS certificate verification
                         for HTTPS targets.
                       type: boolean
                     name:
-                      description: Name is a human-readable identifier for this target.
+                      description: Name is a DNS label used to identify this target.
+                      maxLength: 63
                       minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     namespace:
                       description: Namespace is optional; used when Type is KubernetesService
                         (defaults to CR namespace).
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     path:
                       default: /
                       description: Path is the URL path for HTTP/HTTPS checks (e.g.
                         "/healthz"). Defaults to "/".
+                      maxLength: 2048
+                      pattern: ^/[A-Za-z0-9._~/%-]*$
                       type: string
                     port:
                       description: Port to test connectivity against.
@@ -144,6 +152,7 @@ spec:
                   - port
                   - type
                   type: object
+                maxItems: 100
                 minItems: 1
                 type: array
               ttlSecondsAfterFinished:
@@ -222,10 +231,11 @@ spec:
                 format: int64
                 type: integer
               nonCompliantTargets:
-                description: NonCompliantTargets holds the names of targets whose
-                  observed access did not match the expectation.
+                description: NonCompliantTargets holds targets whose checks failed,
+                  including errors and inconclusive results.
                 items:
                   type: string
+                maxItems: 100
                 type: array
               observedGeneration:
                 description: ObservedGeneration tracks the spec generation that produced
@@ -246,6 +256,15 @@ spec:
                       type: string
                     name:
                       type: string
+                    outcome:
+                      description: Outcome differentiates confirmed access, confirmed
+                        blocking, and probe failures.
+                      enum:
+                      - allowed
+                      - blocked
+                      - error
+                      - inconclusive
+                      type: string
                     protocol:
                       description: ProtocolType defines the protocol for the connectivity
                         check.
@@ -264,6 +283,7 @@ spec:
                   - protocol
                   - reachable
                   type: object
+                maxItems: 100
                 type: array
             type: object
         type: object

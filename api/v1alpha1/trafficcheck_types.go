@@ -50,9 +50,26 @@ const (
 	ProtocolHTTPS ProtocolType = "HTTPS"
 )
 
+// ProbeOutcome describes what the probe could establish about a target.
+// Inconclusive is used for UDP because a successful UDP send does not prove delivery.
+// +kubebuilder:validation:Enum=allowed;blocked;error;inconclusive
+type ProbeOutcome string
+
+const (
+	ProbeOutcomeAllowed      ProbeOutcome = "allowed"
+	ProbeOutcomeBlocked      ProbeOutcome = "blocked"
+	ProbeOutcomeError        ProbeOutcome = "error"
+	ProbeOutcomeInconclusive ProbeOutcome = "inconclusive"
+)
+
+// MaxTrafficCheckTargets is the maximum number of targets supported by one TrafficCheck.
+const MaxTrafficCheckTargets = 100
+
 type TargetEndpoint struct {
-	// Name is a human-readable identifier for this target.
+	// Name is a DNS label used to identify this target.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	Name string `json:"name"`
 
 	// Type specifies whether the target is a KubernetesService or External.
@@ -65,10 +82,14 @@ type TargetEndpoint struct {
 
 	// Host is the Service name (for KubernetesService) or FQDN/IP (for External).
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^(([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\\.?|[0-9A-Fa-f:]+)$"
 	Host string `json:"host"`
 
 	// Namespace is optional; used when Type is KubernetesService (defaults to CR namespace).
 	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 	Namespace string `json:"namespace,omitempty"`
 
 	// Port to test connectivity against.
@@ -83,6 +104,8 @@ type TargetEndpoint struct {
 
 	// Path is the URL path for HTTP/HTTPS checks (e.g. "/healthz"). Defaults to "/".
 	// +kubebuilder:default="/"
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern="^/[A-Za-z0-9._~/%-]*$"
 	// +optional
 	Path string `json:"path,omitempty"`
 
@@ -115,6 +138,7 @@ type TrafficCheckSpec struct {
 
 	// Targets is the list of internal or external endpoints to verify.
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=100
 	Targets []TargetEndpoint `json:"targets"`
 
 	// ProbeImage optionally overrides the operator's configured default image for connectivity checks.
@@ -129,9 +153,11 @@ type TrafficCheckSpec struct {
 }
 
 type TargetResult struct {
-	Name        string       `json:"name"`
-	Protocol    ProtocolType `json:"protocol"`
-	Address     string       `json:"address"`
+	Name     string       `json:"name"`
+	Protocol ProtocolType `json:"protocol"`
+	Address  string       `json:"address"`
+	// Outcome differentiates confirmed access, confirmed blocking, and probe failures.
+	Outcome     ProbeOutcome `json:"outcome,omitempty"`
 	Reachable   bool         `json:"reachable"`
 	Message     string       `json:"message,omitempty"`
 	LastChecked metav1.Time  `json:"lastChecked"`
@@ -145,9 +171,11 @@ type TrafficCheckStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Results holds the connectivity outcome for each configured target.
+	// +kubebuilder:validation:MaxItems=100
 	Results []TargetResult `json:"results,omitempty"`
 
-	// NonCompliantTargets holds the names of targets whose observed access did not match the expectation.
+	// NonCompliantTargets holds targets whose checks failed, including errors and inconclusive results.
+	// +kubebuilder:validation:MaxItems=100
 	NonCompliantTargets []string `json:"nonCompliantTargets,omitempty"`
 
 	// Conditions represent the latest available observations of the TrafficCheck state.

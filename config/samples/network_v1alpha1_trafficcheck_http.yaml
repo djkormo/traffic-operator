@@ -1,0 +1,27 @@
+apiVersion: network.djkormo.github.io/v1alpha1
+kind: TrafficCheck
+metadata:
+  name: http-connectivity
+  namespace: default
+spec:
+  podLabels:
+    app: frontend
+  probeImage: nicolaka/netshoot:latest
+  targets:
+    - name: backend-health
+      type: KubernetesService
+      protocol: HTTP
+      host: backend-api
+      namespace: default
+      port: 8080
+      path: /healthz
+      expectedStatusCode: 200
+      timeoutSeconds: 3
+    - name: external-api
+      type: External
+      protocol: HTTPS
+      host: api.github.com
+      port: 443
+      path: /
+      expectedStatusCode: 200
+      timeoutSeconds: 5

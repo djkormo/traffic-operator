@@ -46,6 +46,11 @@ const (
 	testContainerProbe = "probe"
 )
 
+const testWebValue = "web"
+const testTargetName = "target"
+const testUnreachableTargetName = "unreachable-target"
+const testPublicDNSTargetName = "public-dns"
+
 var (
 	ctx       context.Context
 	cancel    context.CancelFunc

@@ -49,7 +49,7 @@ It continuously reconciles `TrafficCheck` custom resources by orchestrating ephe
 
 ## Installation via Helm
 
-The recommended way to deploy `traffic-operator` is via the provided Helm chart in [`charts/traffic-operator`](file:///mnt/c/development/kubernetes/traffic-operator/charts/traffic-operator).
+The recommended way to deploy `traffic-operator` is via the provided Helm chart at https://djkormo.github.io/traffic-operator/
 
 ### Install the Chart
 
@@ -136,9 +136,13 @@ kubectl get trafficcheck connectivity-check
 kubectl describe trafficcheck connectivity-check
 ```
 
-Set `access: false` on a target to assert that the probe cannot reach it. The `Ready` condition is true when the observed result matches each target's expected `access` value; `.status.results[].reachable` continues to report observed connectivity. Thus, a correctly blocked target has `reachable: false` while the `TrafficCheck` can still be `Ready=True`. Omitting `access` defaults to `true`.
+Each `TrafficCheck` supports at most 100 targets, and probe logs are capped at 1 MiB. Probe Jobs and pods have a 10-minute active deadline; probe containers request 10m CPU and 32 MiB memory, with limits of 500m CPU and 128 MiB memory. Kubernetes Service targets resolve as `<service>.<namespace>.svc`, using the probe pod's DNS search domains instead of assuming `cluster.local`. Target names and target namespaces must be DNS labels. Hosts must be hostnames or IP addresses. HTTP paths must start with `/` and may contain only letters, digits, `.`, `_`, `~`, `/`, `%`, and `-`; invalid targets are rejected by the controller and are never passed to a probe Job.
 
-`access` is an expectation only: the operator creates probe Jobs and reports results, but does not create or enforce NetworkPolicies. Configure a policy separately so it selects the probe pod. The labels under `spec.podLabels` are applied to that pod and should match the policy's pod selector. For service targets, ensure DNS is allowed when the probe uses a service hostname; otherwise a DNS failure can also appear as unreachable.
+While a probe Job is pending, reconciliation waits for owned Job events rather than polling at a fixed interval.
+
+Set `access: false` on a target to assert that the probe cannot reach it. The `Ready` condition is true only when every configured target has exactly one valid result and its observed result matches the expected `access` value; `.status.results[].reachable` reports whether a connection was confirmed. A false `reachable` value alone does not prove that traffic was blocked: inspect `outcome`, which can be `allowed`, `blocked`, `error`, or `inconclusive`. DNS failures, missing probe tools, malformed or missing results, and failed Jobs are errors and never satisfy `access: false`. `kubectl get trafficcheck` shows every target whose check did not pass—including errors and inconclusive results—in the `NONCOMPLIANT` column; existing failed results are backfilled on the next reconciliation. Omitting `access` defaults to `true`.
+
+UDP probes are reported as `inconclusive`: sending a UDP packet without an application response cannot prove whether a NetworkPolicy allowed or dropped it, so it cannot make a check ready. Previously stored UDP successes are downgraded to `inconclusive` on the next reconciliation. `access` is an expectation only: the operator creates probe Jobs and reports results, but does not create or enforce NetworkPolicies. Configure a policy separately so it selects the probe pod. The labels under `spec.podLabels` are applied to that pod and should match the policy's pod selector.
 
 ```yaml
 spec:
@@ -155,6 +159,8 @@ spec:
 ```
 
 The deny example is also available as [`config/samples/network_v1alpha1_trafficcheck_deny.yaml`](config/samples/network_v1alpha1_trafficcheck_deny.yaml). It assumes your cluster has a policy that blocks the selected probe pod from reaching the database.
+
+Additional examples in [`config/samples/`](config/samples/) cover [HTTP and HTTPS status checks](config/samples/network_v1alpha1_trafficcheck_http.yaml), [mixed allowed and blocked expectations](config/samples/network_v1alpha1_trafficcheck_mixed_access.yaml), and [UDP's inconclusive outcome](config/samples/network_v1alpha1_trafficcheck_udp_inconclusive.yaml). Apply these manifests individually; the HTTP and mixed-access examples assume the referenced services and matching NetworkPolicies exist in your cluster.
 
 ---
 
@@ -181,7 +187,7 @@ When a probe Job finishes, its results are recorded in the `TrafficCheck.status`
 
 To run another probe, use one of these methods:
 
-1. **On-demand re-run**: Set the re-run annotation. If the current Job still exists, the controller deletes it and then creates a replacement Job for the current generation.
+1. **On-demand re-run**: Set the re-run annotation. If the current Job still exists, the controller deletes it and then creates a replacement Job for the current generation. Once the old Job is gone and the replacement is created, the annotation is retained and reset to `"false"`.
    ```bash
    kubectl annotate trafficcheck connectivity-check network.djkormo.github.io/re-run="true" --overwrite
    ```

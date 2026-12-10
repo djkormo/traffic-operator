@@ -22,6 +22,7 @@ import (
 var _ = Describe("TrafficCheck Controller", func() {
 	const namespace = "default"
 	const defaultServiceAccount = "default"
+	const readyConditionType = "Ready"
 
 	ctx := context.Background()
 
@@ -45,6 +46,9 @@ var _ = Describe("TrafficCheck Controller", func() {
 				Name:      jobName + "-pod",
 				Namespace: namespace,
 				Labels:    map[string]string{testLabelJobName: jobName},
+				OwnerReferences: []metav1.OwnerReference{
+					jobOwnerReference(&job),
+				},
 			},
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{Name: testContainerProbe, Image: testNetshootImg}},
@@ -80,7 +84,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 				Namespace: namespace,
 			},
 			Spec: networkv1alpha1.TrafficCheckSpec{
-				PodLabels:               map[string]string{"app": "frontend", "tier": "web"},
+				PodLabels:               map[string]string{"app": "frontend", "tier": testWebValue},
 				ServiceAccountName:      defaultServiceAccount,
 				TTLSecondsAfterFinished: ptr.To(ttl),
 				Targets: []networkv1alpha1.TargetEndpoint{
@@ -92,15 +96,15 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		fakeLogs := "RESULT|k8s-api|TCP|kubernetes.default.svc.cluster.local:443|PASS|TCP connection succeeded\n" +
-			"RESULT|github|TCP|api.github.com:443|PASS|TCP connection succeeded\n"
+		fakeLogs := "RESULT|k8s-api|TCP|kubernetes.default.svc:443|allowed|PASS|true|TCP connection succeeded\n" +
+			"RESULT|github|TCP|api.github.com:443|allowed|PASS|true|TCP connection succeeded\n"
 		r := newReconciler(fakeLogs)
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		// 1st Reconcile: create Job
 		res, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(res).To(Equal(reconcile.Result{}))
 
 		jobName := fmt.Sprintf("traffic-probe-%s-g1", crName)
 		var job batchv1.Job
@@ -110,7 +114,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(job.Spec.TTLSecondsAfterFinished).To(Equal(ptr.To(int32(120))))
 		Expect(job.Spec.BackoffLimit).To(Equal(ptr.To(int32(0))))
 		Expect(job.Spec.Template.Labels).To(HaveKeyWithValue("app", "frontend"))
-		Expect(job.Spec.Template.Labels).To(HaveKeyWithValue("tier", "web"))
+		Expect(job.Spec.Template.Labels).To(HaveKeyWithValue("tier", testWebValue))
 		Expect(job.Spec.Template.Labels).To(HaveKeyWithValue("traffic-operator/probe", strTrue))
 		Expect(job.Spec.Template.Spec.ServiceAccountName).To(Equal(defaultServiceAccount))
 		Expect(job.Spec.Template.Spec.AutomountServiceAccountToken).To(Equal(ptr.To(false)))
@@ -145,7 +149,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(updated.Status.Results[0].Reachable).To(BeTrue())
 		Expect(updated.Status.Results[1].Reachable).To(BeTrue())
 
-		readyCond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
+		readyCond := meta.FindStatusCondition(updated.Status.Conditions, readyConditionType)
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(readyCond.Reason).To(Equal("AllTargetsMatched"))
@@ -171,7 +175,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|blocked-ext|TCP|example.com:443|FAIL|TCP connection timed out or refused\n")
+		r := newReconciler("RESULT|blocked-ext|TCP|example.com:443|blocked|FAIL|false|TCP connection timed out or refused\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		_, err := r.Reconcile(ctx, req)
@@ -187,7 +191,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(updated.Status.Results[0].Reachable).To(BeFalse())
 		Expect(updated.Status.NonCompliantTargets).To(Equal([]string{"blocked-ext"}))
 
-		readyCond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
+		readyCond := meta.FindStatusCondition(updated.Status.Conditions, readyConditionType)
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
 		Expect(readyCond.Reason).To(Equal("AccessExpectationFailed"))
@@ -210,7 +214,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|blocked-db|TCP|database.production.svc.cluster.local:5432|PASS|false|TCP connection timed out or refused\n")
+		r := newReconciler("RESULT|blocked-db|TCP|database.production.svc:5432|blocked|PASS|false|TCP connection timed out or refused\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 		_, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
@@ -225,13 +229,184 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(updated.Status.Results).To(HaveLen(1))
 		Expect(updated.Status.Results[0].Reachable).To(BeFalse())
 		Expect(updated.Status.NonCompliantTargets).To(BeEmpty())
-		readyCond := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
+		readyCond := meta.FindStatusCondition(updated.Status.Conditions, readyConditionType)
 		Expect(readyCond).NotTo(BeNil())
 		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
 		Expect(readyCond.Reason).To(Equal("AllTargetsMatched"))
 	})
 
-	It("probes UDP targets with -u flag and records UDP protocol in status", func() {
+	It("sets Ready=False when the probe Job fails without producing logs", func() {
+		crName := "check-job-failed"
+		tc := &networkv1alpha1.TrafficCheck{
+			ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: namespace},
+			Spec: networkv1alpha1.TrafficCheckSpec{
+				Targets: []networkv1alpha1.TargetEndpoint{
+					{Name: testTargetName, Type: networkv1alpha1.TargetTypeExternal, Host: "example.com", Port: 443},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, tc) }()
+
+		r := newReconciler("")
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		var job batchv1.Job
+		jobName := fmt.Sprintf("traffic-probe-%s-g1", crName)
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, &job)).To(Succeed())
+		job.Status.Failed = 1
+		Expect(k8sClient.Status().Update(ctx, &job)).To(Succeed())
+
+		_, err = r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		var updated networkv1alpha1.TrafficCheck
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &updated)).To(Succeed())
+		Expect(updated.Status.Results).To(HaveLen(1))
+		Expect(updated.Status.Results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeError))
+		Expect(updated.Status.NonCompliantTargets).To(Equal([]string{testTargetName}))
+		readyCond := meta.FindStatusCondition(updated.Status.Conditions, readyConditionType)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal("ProbeJobFailed"))
+	})
+
+	It("backfills non-compliant targets for previously collected failed checks", func() {
+		crName := "check-backfill-noncompliant"
+		tc := &networkv1alpha1.TrafficCheck{
+			ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: namespace},
+			Spec: networkv1alpha1.TrafficCheckSpec{
+				Targets: []networkv1alpha1.TargetEndpoint{
+					{Name: testUnreachableTargetName, Type: networkv1alpha1.TargetTypeExternal, Host: "missing.example", Port: 443},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, tc) }()
+
+		tc.Status.ObservedGeneration = tc.Generation
+		tc.Status.Results = []networkv1alpha1.TargetResult{{
+			Name: testUnreachableTargetName, Protocol: networkv1alpha1.ProtocolTCP,
+			Address: "missing.example:443", Outcome: networkv1alpha1.ProbeOutcomeError,
+			Message: "DNS resolution failed", LastChecked: metav1.Now(),
+		}}
+		meta.SetStatusCondition(&tc.Status.Conditions, metav1.Condition{
+			Type: readyConditionType, Status: metav1.ConditionFalse, ObservedGeneration: tc.Generation,
+			Reason: "ProbeError", Message: "Probe failed",
+		})
+		Expect(k8sClient.Status().Update(ctx, tc)).To(Succeed())
+
+		r := newReconciler("")
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		var updated networkv1alpha1.TrafficCheck
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &updated)).To(Succeed())
+		Expect(updated.Status.NonCompliantTargets).To(Equal([]string{testUnreachableTargetName}))
+	})
+
+	It("restores Ready when recorded results match all access expectations", func() {
+		crName := "check-stale-ready-condition"
+		const gogsServiceName = "gogs-svc"
+		allowed := true
+		blocked := false
+		tc := &networkv1alpha1.TrafficCheck{
+			ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: namespace},
+			Spec: networkv1alpha1.TrafficCheckSpec{
+				Targets: []networkv1alpha1.TargetEndpoint{
+					{
+						Name: "public-api", Type: networkv1alpha1.TargetTypeExternal,
+						Host: "api.github.com", Port: 443, Access: &allowed,
+					},
+					{
+						Name: gogsServiceName, Type: networkv1alpha1.TargetTypeService,
+						Host: gogsServiceName, Namespace: namespace, Port: 1111, Access: &blocked,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, tc) }()
+
+		tc.Status.ObservedGeneration = tc.Generation
+		tc.Status.Results = []networkv1alpha1.TargetResult{
+			{
+				Name: "public-api", Protocol: networkv1alpha1.ProtocolTCP,
+				Address: "api.github.com:443", Outcome: networkv1alpha1.ProbeOutcomeAllowed,
+				Reachable: true, Message: "TCP connection succeeded", LastChecked: metav1.Now(),
+			},
+			{
+				Name: gogsServiceName, Protocol: networkv1alpha1.ProtocolTCP,
+				Address: "gogs-svc.default.svc:1111", Outcome: networkv1alpha1.ProbeOutcomeBlocked,
+				Reachable: false, Message: "TCP connection timed out or refused", LastChecked: metav1.Now(),
+			},
+		}
+		meta.SetStatusCondition(&tc.Status.Conditions, metav1.Condition{
+			Type: readyConditionType, Status: metav1.ConditionFalse, ObservedGeneration: tc.Generation,
+			Reason: "AccessExpectationFailed", Message: "One or more targets did not match the expected access",
+		})
+		Expect(k8sClient.Status().Update(ctx, tc)).To(Succeed())
+
+		r := newReconciler("")
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		var updated networkv1alpha1.TrafficCheck
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &updated)).To(Succeed())
+		Expect(updated.Status.NonCompliantTargets).To(BeEmpty())
+		readyCond := meta.FindStatusCondition(updated.Status.Conditions, readyConditionType)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionTrue))
+		Expect(readyCond.Reason).To(Equal("AllTargetsMatched"))
+	})
+
+	It("downgrades previously reported UDP success to inconclusive", func() {
+		crName := "check-udp-legacy-success"
+		tc := &networkv1alpha1.TrafficCheck{
+			ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: namespace},
+			Spec: networkv1alpha1.TrafficCheckSpec{
+				Targets: []networkv1alpha1.TargetEndpoint{{
+					Name: testPublicDNSTargetName, Type: networkv1alpha1.TargetTypeExternal,
+					Protocol: networkv1alpha1.ProtocolUDP, Host: "1.1.1.1", Port: 53,
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, tc) }()
+
+		tc.Status.ObservedGeneration = tc.Generation
+		tc.Status.Results = []networkv1alpha1.TargetResult{{
+			Name: testPublicDNSTargetName, Protocol: networkv1alpha1.ProtocolUDP,
+			Address: "1.1.1.1:53", Outcome: networkv1alpha1.ProbeOutcomeAllowed,
+			Reachable: true, Message: "UDP connection succeeded", LastChecked: metav1.Now(),
+		}}
+		meta.SetStatusCondition(&tc.Status.Conditions, metav1.Condition{
+			Type: readyConditionType, Status: metav1.ConditionTrue, ObservedGeneration: tc.Generation,
+			Reason: "AllTargetsMatched", Message: "All configured access expectations matched",
+		})
+		Expect(k8sClient.Status().Update(ctx, tc)).To(Succeed())
+
+		r := newReconciler("")
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
+		_, err := r.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		var updated networkv1alpha1.TrafficCheck
+		Expect(k8sClient.Get(ctx, req.NamespacedName, &updated)).To(Succeed())
+		Expect(updated.Status.Results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeInconclusive))
+		Expect(updated.Status.Results[0].Reachable).To(BeFalse())
+		Expect(updated.Status.NonCompliantTargets).To(Equal([]string{testPublicDNSTargetName}))
+		readyCond := meta.FindStatusCondition(updated.Status.Conditions, readyConditionType)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal("ProbeInconclusive"))
+	})
+
+	It("marks UDP targets inconclusive instead of treating a send as proof", func() {
 		crName := "check-udp"
 		tc := &networkv1alpha1.TrafficCheck{
 			ObjectMeta: metav1.ObjectMeta{
@@ -255,7 +430,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|cluster-dns|UDP|kube-dns.kube-system.svc.cluster.local:53|PASS|UDP connection succeeded\n")
+		r := newReconciler("RESULT|cluster-dns|UDP|kube-dns.kube-system.svc:53|inconclusive|FAIL|false|UDP delivery cannot be confirmed without an application response\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		_, err := r.Reconcile(ctx, req)
@@ -264,7 +439,8 @@ var _ = Describe("TrafficCheck Controller", func() {
 		jobName := fmt.Sprintf("traffic-probe-%s-g1", crName)
 		var job batchv1.Job
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, &job)).To(Succeed())
-		Expect(job.Spec.Template.Spec.Containers[0].Command[2]).To(ContainSubstring("nc -z -u -w 3 kube-dns.kube-system.svc.cluster.local 53"))
+		Expect(job.Spec.Template.Spec.Containers[0].Command[2]).To(ContainSubstring("outcome=inconclusive"))
+		Expect(job.Spec.Template.Spec.Containers[0].Command[2]).To(ContainSubstring("nc -z -u -w 3"))
 
 		simulateJobCompletion(jobName)
 		_, err = r.Reconcile(ctx, req)
@@ -274,8 +450,14 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Get(ctx, req.NamespacedName, &updated)).To(Succeed())
 		Expect(updated.Status.Results).To(HaveLen(1))
 		Expect(updated.Status.Results[0].Protocol).To(Equal(networkv1alpha1.ProtocolUDP))
-		Expect(updated.Status.Results[0].Reachable).To(BeTrue())
-		Expect(updated.Status.Results[0].Message).To(Equal("UDP connection succeeded"))
+		Expect(updated.Status.Results[0].Reachable).To(BeFalse())
+		Expect(updated.Status.Results[0].Outcome).To(Equal(networkv1alpha1.ProbeOutcomeInconclusive))
+		Expect(updated.Status.Results[0].Message).To(Equal("UDP delivery cannot be confirmed without an application response"))
+		Expect(updated.Status.NonCompliantTargets).To(Equal([]string{"cluster-dns"}))
+		readyCond := meta.FindStatusCondition(updated.Status.Conditions, readyConditionType)
+		Expect(readyCond).NotTo(BeNil())
+		Expect(readyCond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(readyCond.Reason).To(Equal("ProbeInconclusive"))
 	})
 
 	It("probes HTTP and HTTPS targets with curl and records HTTP status codes", func() {
@@ -305,7 +487,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|k8s-livez|HTTPS|https://kubernetes.default.svc.cluster.local:443/livez|PASS|HTTP 200\n")
+		r := newReconciler("RESULT|k8s-livez|HTTPS|https://kubernetes.default.svc:443/livez|allowed|PASS|true|HTTP 200\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		_, err := r.Reconcile(ctx, req)
@@ -315,7 +497,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		var job batchv1.Job
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, &job)).To(Succeed())
 		cmd := job.Spec.Template.Spec.Containers[0].Command[2]
-		Expect(cmd).To(ContainSubstring(`curl -sS -o /dev/null -w "%{http_code}" --max-time 3 -k "https://kubernetes.default.svc.cluster.local:443/livez"`))
+		Expect(cmd).To(ContainSubstring(`curl -sS -o /dev/null -w "%{http_code}" --max-time 3 -k 'https://kubernetes.default.svc:443/livez'`))
 		Expect(cmd).To(ContainSubstring(`[ "$code" -eq 200 ]`))
 
 		simulateJobCompletion(jobName)
@@ -346,7 +528,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|svc-a|TCP|svc-a.default.svc.cluster.local:80|PASS|TCP connection succeeded\n")
+		r := newReconciler("RESULT|svc-a|TCP|svc-a.default.svc:80|allowed|PASS|true|TCP connection succeeded\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		// Run generation 1 to completion
@@ -392,7 +574,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|svc-stop|TCP|svc-stop.default.svc.cluster.local:80|PASS|TCP connection succeeded\n")
+		r := newReconciler("RESULT|svc-stop|TCP|svc-stop.default.svc:80|allowed|PASS|true|TCP connection succeeded\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		res, err := r.Reconcile(ctx, req)
@@ -427,7 +609,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		fakeLogs := "RESULT|svc-b|TCP|svc-b.default.svc.cluster.local:80|PASS|TCP connection succeeded\n"
+		fakeLogs := "RESULT|svc-b|TCP|svc-b.default.svc:80|allowed|PASS|true|TCP connection succeeded\n"
 		r := newReconciler(fakeLogs)
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
@@ -489,7 +671,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|svc-c|TCP|svc-c.default.svc.cluster.local:80|PASS|TCP connection succeeded\n")
+		r := newReconciler("RESULT|svc-c|TCP|svc-c.default.svc:80|allowed|PASS|true|TCP connection succeeded\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		// 1. Initial reconcile and job completion
@@ -537,7 +719,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, &job))).To(BeTrue())
 	})
 
-	It("triggers reconciliation on demand via re-run annotation", func() {
+	It("triggers reconciliation on demand and resets re-run annotation to false", func() {
 		crName := "check-rerun-annotation"
 		tc := &networkv1alpha1.TrafficCheck{
 			ObjectMeta: metav1.ObjectMeta{
@@ -553,7 +735,7 @@ var _ = Describe("TrafficCheck Controller", func() {
 		Expect(k8sClient.Create(ctx, tc)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, tc) }()
 
-		r := newReconciler("RESULT|svc-d|TCP|svc-d.default.svc.cluster.local:80|PASS|TCP connection succeeded\n")
+		r := newReconciler("RESULT|svc-d|TCP|svc-d.default.svc:80|allowed|PASS|true|TCP connection succeeded\n")
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: namespace}}
 
 		// Initial run
@@ -572,10 +754,10 @@ var _ = Describe("TrafficCheck Controller", func() {
 		tc.Annotations[networkv1alpha1.AnnotationReRun] = strTrue
 		Expect(k8sClient.Update(ctx, tc)).To(Succeed())
 
-		// Reconcile deletes the existing job and requests requeue
+		// Reconcile deletes the existing job; its owner event triggers the next reconcile.
 		res, err := r.Reconcile(ctx, req)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(res).To(Equal(reconcile.Result{}))
 
 		// Once deleted, next reconcile creates a new job
 		deleteJobAndPods(jobName)
@@ -588,5 +770,8 @@ var _ = Describe("TrafficCheck Controller", func() {
 			var job batchv1.Job
 			return k8sClient.Get(ctx, types.NamespacedName{Name: jobName, Namespace: namespace}, &job)
 		}, "10s", "1s").Should(Succeed())
+
+		Expect(k8sClient.Get(ctx, req.NamespacedName, tc)).To(Succeed())
+		Expect(tc.Annotations).To(HaveKeyWithValue(networkv1alpha1.AnnotationReRun, strFalse))
 	})
 })

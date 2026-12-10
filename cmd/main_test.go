@@ -211,7 +211,6 @@ func TestDefaultSetupReconciler(t *testing.T) {
 	t.Setenv(defaultProbeImageEnv, "")
 	t.Setenv(configMapNameEnv, "")
 	t.Setenv(podNamespaceEnv, "traffic-operator-system")
-	t.Setenv(helmReleaseNameEnv, testTrafficOperatorName)
 	cfg := &rest.Config{Host: testValidHost}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                 scheme,
@@ -248,19 +247,18 @@ func TestDefaultSetupReconciler(t *testing.T) {
 
 func TestEnsureProbeConfigMapCreatesWhenMissing(t *testing.T) {
 	clientset := kubernetesfake.NewSimpleClientset()
-	image, err := ensureProbeConfigMap(
+	probeSettings, err := ensureProbeConfigMap(
 		context.Background(),
 		clientset,
 		"traffic-operator-system",
 		"traffic-operator-config",
 		"nicolaka/netshoot:test",
-		testTrafficOperatorName,
 	)
 	if err != nil {
 		t.Fatalf("ensureProbeConfigMap failed: %v", err)
 	}
-	if image != "nicolaka/netshoot:test" {
-		t.Fatalf("expected configured default image, got %q", image)
+	if probeSettings.DefaultProbeImage != "nicolaka/netshoot:test" {
+		t.Fatalf("expected configured default image, got %q", probeSettings.DefaultProbeImage)
 	}
 
 	configMap, err := clientset.CoreV1().ConfigMaps("traffic-operator-system").Get(
@@ -271,11 +269,17 @@ func TestEnsureProbeConfigMapCreatesWhenMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get created ConfigMap: %v", err)
 	}
-	if configMap.Data[defaultProbeImageEnv] != image {
-		t.Errorf("expected ConfigMap image %q, got %q", image, configMap.Data[defaultProbeImageEnv])
+	if configMap.Data[defaultProbeImageEnv] != probeSettings.DefaultProbeImage {
+		t.Errorf("expected ConfigMap image %q, got %q", probeSettings.DefaultProbeImage, configMap.Data[defaultProbeImageEnv])
 	}
-	if configMap.Annotations["meta.helm.sh/release-name"] != testTrafficOperatorName {
-		t.Errorf("expected Helm release ownership annotation, got %q", configMap.Annotations["meta.helm.sh/release-name"])
+	if _, ok := configMap.Data[operatorconfig.ProbeResourcesConfigMapKey]; !ok {
+		t.Error("expected ConfigMap to contain probe resources")
+	}
+	if got := configMap.Labels["app.kubernetes.io/managed-by"]; got != "traffic-operator" {
+		t.Errorf("expected operator ownership label, got %q", got)
+	}
+	if _, hasHelmOwnership := configMap.Annotations["meta.helm.sh/release-name"]; hasHelmOwnership {
+		t.Error("operator-created ConfigMap must not claim Helm ownership")
 	}
 }
 
@@ -288,19 +292,18 @@ func TestEnsureProbeConfigMapPreservesExistingValue(t *testing.T) {
 		Data: map[string]string{defaultProbeImageEnv: "custom/netshoot:v2"},
 	})
 
-	image, err := ensureProbeConfigMap(
+	probeSettings, err := ensureProbeConfigMap(
 		context.Background(),
 		clientset,
 		"traffic-operator-system",
 		"traffic-operator-config",
 		"nicolaka/netshoot:test",
-		"",
 	)
 	if err != nil {
 		t.Fatalf("ensureProbeConfigMap failed: %v", err)
 	}
-	if image != "custom/netshoot:v2" {
-		t.Fatalf("expected existing ConfigMap image, got %q", image)
+	if probeSettings.DefaultProbeImage != "custom/netshoot:v2" {
+		t.Fatalf("expected existing ConfigMap image, got %q", probeSettings.DefaultProbeImage)
 	}
 }
 
@@ -318,7 +321,6 @@ func TestEnsureProbeConfigMapRejectsEmptyValue(t *testing.T) {
 		"traffic-operator-system",
 		"traffic-operator-config",
 		"nicolaka/netshoot:test",
-		"",
 	)
 	if err == nil {
 		t.Fatal("expected error for existing ConfigMap without a probe image")
