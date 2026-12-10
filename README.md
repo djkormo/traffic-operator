@@ -1,6 +1,6 @@
 # traffic-operator
 
-> **Latest release: Helm chart `0.5.0` (appVersion `0.0.5`) — [release notes](#helm-chart-changelog)**
+> **Latest release: Helm chart `0.6.0` (appVersion `0.0.6`) — [release notes](#helm-chart-changelog)**
 
 
 `traffic-operator` is a Kubernetes operator designed to validate network connectivity and policy enforcement within a Kubernetes cluster and towards external endpoints.
@@ -51,7 +51,7 @@ It continuously reconciles `TrafficCheck` custom resources by orchestrating ephe
 The `traffic-operator` Helm chart is published and hosted via GitHub Pages (`gh-pages` branch) at:
 **`https://djkormo.github.io/traffic-operator`**
 
-> **Latest available chart version: `0.5.0`** (appVersion `0.0.5`)
+> **Latest available chart version: `0.6.0`** (appVersion `0.0.6`)
 
 ### Option 1: Install from GitHub Pages Repository (Recommended)
 
@@ -66,7 +66,7 @@ The `traffic-operator` Helm chart is published and hosted via GitHub Pages (`gh-
    helm search repo traffic-operator
    ```
 
-3. **Install the operator** (latest `0.5.0`):
+3. **Install the operator** (latest `0.6.0`):
    ```bash
    helm install traffic-operator traffic-operator/traffic-operator \
      --namespace traffic-operator-system \
@@ -78,7 +78,7 @@ The `traffic-operator` Helm chart is published and hosted via GitHub Pages (`gh-
    helm install traffic-operator traffic-operator/traffic-operator \
      --namespace traffic-operator-system \
      --create-namespace \
-     --version 0.5.0
+     --version 0.6.0
    ```
 
 5. **(Optional) Install or upgrade with custom values**:
@@ -91,7 +91,7 @@ The `traffic-operator` Helm chart is published and hosted via GitHub Pages (`gh-
 
 ### Option 2: Install from Local Chart Directory
 
-If you cloned this repository locally, you can install directly from the [`charts/traffic-operator`](file:///mnt/c/development/kubernetes/traffic-operator/charts/traffic-operator) directory:
+If you cloned this repository locally, you can install directly from the [`charts/traffic-operator`](https://github.com/djkormo/traffic-operator/tree/release0.0.6/charts/traffic-operator) directory:
 
 ```bash
 helm install traffic-operator ./charts/traffic-operator \
@@ -105,9 +105,9 @@ helm install traffic-operator ./charts/traffic-operator \
 kubectl get pods -n traffic-operator-system -l control-plane=controller-manager
 ```
 
-For full Helm chart configuration options and values reference, see the [Chart README](file:///mnt/c/development/kubernetes/traffic-operator/charts/traffic-operator/README.md).
+For full Helm chart configuration options and values reference, see the [Chart README](https://github.com/djkormo/traffic-operator/blob/release0.0.6/charts/traffic-operator/README.md).
 
-Chart 0.5.0 renders the TrafficCheck CRD as a Helm-managed resource. Set `crds.enabled=false` if you manage the CRD separately. Note that uninstalling the chart with CRD rendering enabled can delete the CRD and its `TrafficCheck` resources.
+Chart 0.6.0 renders the TrafficCheck CRD as a Helm-managed resource. Set `crds.enabled=false` if you manage the CRD separately. Note that uninstalling the chart with CRD rendering enabled can delete the CRD and its `TrafficCheck` resources. Probe resource and security settings are configurable through chart values; changes apply to newly created probe Jobs without restarting the operator.
 
 ---
 
@@ -230,6 +230,17 @@ You can reconcile the `TrafficCheck` resource through any of the following metho
 ---
 
 ## Helm Chart Changelog
+
+### 0.6.0 (2026-12-10)
+
+- **Operator appVersion**: `0.0.6`
+- Added `probe.resources`, `probe.podSecurityContext`, and `probe.containerSecurityContext` chart values for probe Job resource requirements and security settings. Required non-root, RuntimeDefault seccomp, no privilege escalation, read-only filesystem, and dropped capabilities are enforced.
+- Probe settings are read when each Job is created, so ConfigMap updates affect new Jobs without restarting the operator; running Jobs are unchanged.
+- Added per-target outcomes (`allowed`, `blocked`, `error`, or `inconclusive`). Failed checks and inconclusive UDP checks cannot satisfy an `access: false` expectation.
+- Tightened `TrafficCheck` validation for target names, namespaces, hosts, and HTTP paths, and capped each resource at 100 targets.
+- Hardened probe result handling so malformed, missing, or oversized results cannot be treated as successful checks.
+- **Upgrade note**: Check existing `TrafficCheck` targets against the stricter validation rules before updating them. Uninstalling the chart while `crds.enabled` is true can delete the CRD and its `TrafficCheck` resources; set `crds.enabled: false` when managing the CRD separately.
+- Download: [`traffic-operator-0.6.0.tgz`](https://github.com/djkormo/traffic-operator/releases/download/traffic-operator-0.6.0/traffic-operator-0.6.0.tgz)
 
 ### 0.5.0 (2026-11-25)
 
