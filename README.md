@@ -2,7 +2,7 @@ Look at https://djkormo.github.io/traffic-operator/
 
 # traffic-operator
 
-> **Latest release: Helm chart `0.5.0` (appVersion `0.0.5`) — [release notes](#helm-chart-releases)**
+> **Latest release: Helm chart `0.6.0` (appVersion `0.0.6`) — [release notes](#helm-chart-releases)**
 
 `traffic-operator` is a Kubernetes operator designed to validate network connectivity and policy enforcement within a Kubernetes cluster and towards external endpoints.
 
@@ -67,12 +67,13 @@ The chart stores probe-job settings in a dedicated ConfigMap. Configure the imag
 kubectl get pods -n traffic-operator-system
 ```
 
-For full Helm chart configuration options, see the [Chart README](file:///mnt/c/development/kubernetes/traffic-operator/charts/traffic-operator/README.md).
+For full Helm chart configuration options, see the [Chart README](charts/traffic-operator/README.md).
 
 ### Helm Chart History
 
 | Chart version | Application version | Release |
 |---|---|---|
+| 0.6.0 | 0.0.6 | Released 2026-12-10 |
 | 0.5.0 | 0.0.5 | Released 2026-11-25 |
 | 0.4.0 | 0.0.4 | [traffic-operator-0.4.0](https://github.com/djkormo/traffic-operator/tree/traffic-operator-0.4.0) |
 | 0.3.0 | 0.0.3 | [traffic-operator-0.3.0](https://github.com/djkormo/traffic-operator/tree/traffic-operator-0.3.0) |
@@ -86,7 +87,7 @@ For full Helm chart configuration options, see the [Chart README](file:///mnt/c/
 Alternatively, deploy using Kustomize:
 
 ```bash
-make deploy IMG=djkormo/traffic-operator:0.0.4
+make deploy IMG=djkormo/traffic-operator:0.0.6
 ```
 
 ---
@@ -217,6 +218,15 @@ Deleting a Job manually only removes that Job; it does not request another probe
 ---
 
 ## Helm Chart Releases
+
+### 0.6.0 (2026-12-10)
+
+- **Operator appVersion**: `0.0.6`
+- Added Helm settings for probe-job CPU and memory resources and pod/container security contexts, with validation that preserves required security controls.
+- Added `TrafficCheck` outcome reporting (`allowed`, `blocked`, `error`, or `inconclusive`) and clarified non-compliant reporting for failed and inconclusive checks; UDP checks are inconclusive.
+- Tightened CRD validation for target names, namespaces, hosts, and HTTP paths, and capped each `TrafficCheck` at 100 targets.
+- Hardened probe result handling so malformed, missing, or oversized results cannot be reported as successful checks.
+- **Upgrade note**: Review existing `TrafficCheck` resources for the new target validation rules before updating them.
 
 ### 0.5.0 (2026-11-25)
 
